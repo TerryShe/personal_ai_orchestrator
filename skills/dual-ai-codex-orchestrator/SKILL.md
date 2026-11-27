@@ -4,113 +4,104 @@ description: >-
   Engineering-grade dual-AI development workflow where Antigravity acts as Master Controller,
   Architect, and Independent Code Reviewer while driving the local OpenAI Codex CLI (`codex`)
   via the global `codex-orch` CLI. Use this skill whenever the user asks to orchestrate or
-  delegate coding to local Codex, run a dual-AI review loop, initialize dual-AI governance in
-  a repository, or generate Codex task cost/duration reports.
+  delegate coding to local Codex, run parallel Task DAGs in isolated git worktrees, execute
+  a dual-AI review loop, initialize dual-AI governance in a repository, or generate Codex
+  quota and task cost/duration reports.
 ---
 
-# Dual-AI Codex Orchestrator
+# Dual-AI Codex Orchestrator (`v1.2.0`)
 
-Use this workflow to manage software development in **any** repository with strict role separation, deterministic complexity routing, verification-gated escalation, per-task records, automated quality gates, and auditable review loops.
+Use this workflow to manage software development in **any** repository with strict role separation, isolated Git worktrees, declarative 0-token gates, screenshot-in-the-loop UI fixes, parallel Task DAG execution, deterministic complexity routing, and auditable review loops.
 
 ## Role Boundaries
 
 - **Antigravity (Master Controller / Architect / Reviewer)**:
-  - Owns architecture, contracts, backlog breakdown, difficulty tier selection, git branching/merging, automated quality gates (lint/test/build), and independent `git diff` review.
+  - Owns architecture, contracts, DAG/backlog decomposition, difficulty tier selection, independent `git diff` review (including Oracle Protection), and final merges.
   - Delegates concrete feature implementation and review-driven fixes to local `codex` via `codex-orch`.
 - **Local `codex` CLI (Implementation Engineer)**:
-  - Works inside `--sandbox workspace-write` on scoped tickets.
-  - Receives clear specs, explicit in-scope/out-of-scope directories, and exact contract references.
+  - Works inside `--sandbox workspace-write` (ideally inside an isolated `.worktrees/<TICKET>` directory) on scoped tickets.
 
 ## Prerequisites Check
 
-Verify both CLIs are on `PATH` and optionally check live Codex subscription quota before heavy runs:
 ```bash
 which codex codex-orch
 codex-orch quota
 ```
-If `codex-orch` is not on `PATH`, run the bundled script directly:
-[codex_orch.py](./scripts/codex_orch.py)
 
-## Standard 6-Step Ticket Lifecycle
+## Step 1: Bootstrap Repository & Project Config (First Time Only)
 
-### 1. Bootstrap Repository & Persist Project-Level Default (First Time Only)
 The **first time** the user asks for dual-AI collaboration in a repository, run:
 ```bash
 codex-orch init
 ```
 This idempotently:
-- Adds `.agent_runs/` to `.gitignore`.
-- Creates/updates project-root **`GEMINI.md`** with an always-on workspace rule so **all future sessions in this repository** automatically default to dual-AI orchestration for concrete code writing, module/feature implementation, and bug fixes (using `GEMINI.md` rather than `AGENTS.md` prevents Codex CLI from misreading Master-Controller delegation rules as its own instructions).
-- Scaffolds `docs/ORCHESTRATION.md`, `docs/BACKLOG.md`, `docs/REVIEW_LOG.md`, and `docs/tasks/TEMPLATE.md` without overwriting existing files unless `--force` is passed (use `--no-default-rule` only if the user explicitly wants single-session opt-in).
+- Adds `.agent_runs/`, `.worktrees/`, and `codex-orch.local.toml` to `.gitignore`.
+- Creates/updates project-root **`GEMINI.md`** (always-on rule for Antigravity across all future sessions, leaving `AGENTS.md` conflict-free for Codex).
+- Creates `codex-orch.toml` (shared project `setup` hooks, `[gates]`, `[env]`, and `[tiers]`; machine-specific overrides belong in git-ignored `codex-orch.local.toml`).
+- Scaffolds `docs/ORCHESTRATION.md`, `docs/BACKLOG.md`, `docs/REVIEW_LOG.md`, and `docs/tasks/TEMPLATE.md`.
 
-### 2. Create Task Sheet & Feature Branch
-Create a dedicated per-task engineering record under `docs/tasks/` and branch cleanly from the main branch:
-```bash
-codex-orch new-task --ticket T1 --title "short-feature-slug" --milestone M1
-git checkout -b feat/t1-short-feature-slug
-```
-Fill in exact **In Scope**, **Out of Scope**, and **Acceptance Criteria** in the generated task sheet before dispatching.
+Configure `[worktree].setup` and `[gates]` in `codex-orch.toml` early so every worktree boots ready to test and `codex-orch verify` runs all project gates with **0 LLM tokens**.
 
-### 3. Select Complexity Tier & Dispatch Scoped Spec to Local Codex
+## Step 2: Single Ticket (Worktree Isolated) vs Parallel Task DAG
 
-Use this **4-signal rubric** to classify each ticket before dispatching:
+### Path A — Single Ticket in Isolated Worktree (Recommended Default)
+1. Create per-task record and isolated worktree (keeps main working directory clean on `main` and prevents multi-session branch collisions!):
+   ```bash
+   codex-orch new-task --ticket T1 --title "short-feature-slug" --milestone M1
+   codex-orch worktree create --ticket T1 --branch feat/t1-short-feature-slug
+   ```
+2. Select difficulty tier using the **4-signal rubric**:
 
 | Difficulty Tier | CLI Flags | Model & Effort | Deterministic Rubric (Scope · Risk · Ambiguity) |
 | :--- | :--- | :--- | :--- |
-| **Simple** | `--tier simple` | `gpt-6.2-sol` · `xhigh` | 1–3 files, isolated helpers/UI polish/copy/config/unit tests, or minor review-round fixes with clear instructions |
-| **Medium** | `--tier medium` | `gpt-6.2-astra` · `high` | Single subsystem (multi-file), standard REST/DTO/UI/CRUD implementation where architecture & API contracts are already frozen by Antigravity |
-| **Hard** | `--tier hard --effort <xhigh\|max\|ultra>` | `gpt-6.2-astra` · `xhigh` / `max` / `ultra` *(Master Controller selects exact effort)* | Cross-module/cross-stack invariants, concurrency/locks, crypto/auth/security, multi-tier fallback collectors, or ambiguous root-cause debugging (`xhigh`: complex design; `max`: high-risk invariants; `ultra`: hardest algorithmic/cross-cutting bugs) |
+| **Simple** | `--tier simple` | `gpt-6.2-sol` · `xhigh` | 1–3 files, isolated helpers/UI polish/copy/config/unit tests, or minor review-round fixes |
+| **Medium** | `--tier medium` | `gpt-6.2-astra` · `high` | Single subsystem (multi-file), standard REST/DTO/UI/CRUD with frozen architecture/contracts |
+| **Hard** | `--tier hard --effort <xhigh\|max\|ultra>` | `gpt-6.2-astra` · `xhigh` / `max` / `ultra` *(Master Controller chooses)* | Cross-module invariants, concurrency/locks, crypto/auth/security, multi-tier fallback collectors, or ambiguous debugging |
 
-Dispatch with automatic model capability preflight (checks `~/.codex/models_cache.json`) and optional `--quota-guard` (caps `max`/`ultra` -> `xhigh` when remaining quota < 20% and aborts if 0%):
+3. Dispatch Codex inside the worktree with 0-token auto-verify, rollback checkpoint, and optional screenshot(s) (`-i` / `--image`):
+   ```bash
+   codex-orch run --ticket T1 --tier medium --worktree --verify --checkpoint --quota-guard \
+     --prompt-file /path/to/T1_prompt.md
+   ```
+   - **Visual UI Feedback Loop**: For Android/Web UI bugs, capture a screenshot (e.g. `android screen capture -o ui.png`) and pass `--image ui.png` directly to `run` / `resume` / `escalate` (`codex exec -i`).
+
+### Path B — Parallel Task Dependency DAG (`codex-orch dag`)
+When a milestone splits into independent workstreams (e.g. contract `T1` -> parallel `T2` backend + `T3` Android -> `T4` E2E), define a TOML DAG (see [DAG_EXAMPLE.toml](./resources/DAG_EXAMPLE.toml)):
 ```bash
-codex-orch run --ticket T1 --tier medium --quota-guard --prompt-file /path/to/T1_prompt.md --sandbox workspace-write --timeout 900
+codex-orch dag validate docs/dag.toml
+codex-orch dag plan docs/dag.toml --format mermaid
+# Default review-gated mode: runs independent tasks in a wave concurrently in isolated worktrees,
+# verifies gates & checkpoints, then pauses at AWAITING_REVIEW before unlocking downstream waves:
+codex-orch dag run docs/dag.toml --max-parallel 2
+# After reviewing & approving T1 (merges branch into base_ref and marks DONE):
+codex-orch dag mark-done docs/dag.toml --task T1 --merge
+# Resume immediately unlocks Wave 2 (T2 & T3 in parallel worktrees!):
+codex-orch dag run docs/dag.toml --resume
+# Or for high-confidence CI-gated pipelines:
+codex-orch dag run docs/dag.toml --auto-merge
 ```
-- **Architect-Editor leverage**: The more explicit Antigravity makes the architecture, file paths, and API contract upfront, the more work succeeds cleanly at `simple`/`medium` without burning `max`/`ultra` quota.
-- **Sizing tip**: Keep tickets atomic (~5–15 min runs) so prompt cache hit rates stay >95%.
-- **Pre-warm caches**: Warm offline-restricted toolchains (Gradle, uv/pip, Cargo) before invoking Codex.
-- **Prompt hygiene**: Avoid pasting literal fake API key prefixes inside prompts that can trigger upstream prompt filters.
 
-### 4. Run Automated Quality Gates
-Run the repository's real linters, type-checkers, unit/integration tests, and builds yourself after Codex finishes (never rely solely on the worker's summary).
+## Step 3: 0-Token Gates & Independent Diff Review (Oracle Protection)
 
-### 5. Independent Diff Review (Including Oracle Protection)
-Inspect `git status`, `git diff`, and newly created source files as an independent senior reviewer:
+Run deterministic gates at any time with 0 LLM tokens:
+```bash
+codex-orch verify --ticket T1
+```
+Then inspect `git diff` in `.worktrees/<TICKET>` as an independent senior reviewer:
 - **Contract compliance**: Wire formats, schemas, CLI flags, and error envelopes match specs.
-- **Oracle Protection (anti-test-cheating)**: Inspect diffs on existing test files carefully — REJECT immediately if Codex weakened assertions, deleted/skipped failing tests, or added arbitrary `sleep` hacks to force a green build.
-- **Security**: No hardcoded secrets, no PII/token leaks in logs or `toString()`, safe auth/validation, no command injection or path traversal.
-- **Resilience**: Timeouts, subprocess reaping, error isolation, boundary conditions.
-- **Test quality**: Deterministic, isolated tests without real external credential dependencies.
+- **Oracle Protection**: Inspect diffs on existing test files — REJECT immediately if Codex weakened assertions, deleted/skipped failing tests, or added arbitrary `sleep` hacks to force green checks.
+- **Security & Resilience**: Zero secret/PII leakage, timeouts, process cleanup, edge cases.
 
-### 6. Approve, Downshift Resume, or Verification-Gated Escalation
+## Step 4: Downshift Resume, Escalate, or Approve & Clean Up
 
-- **Minor / straightforward review fixes (non-architectural)**:
-  Resume the same thread and **downshift** to `--tier simple` (`gpt-6.2-sol · xhigh`) for fast, low-cost closure:
+- **Minor review fixes** -> downshift to `--tier simple`:
   ```bash
-  codex-orch resume --ticket T1 --tier simple --thread-id <THREAD_ID> --prompt-file /path/to/T1_review_r1.md
+  codex-orch resume --ticket T1 --tier simple --verify --checkpoint --thread-id <TID> --prompt-file review.md
   ```
-- **Test/gate failure, timeout (`exit 124`), or recurring root cause -> Escalate one rung**:
-  Use `codex-orch escalate` to step up the monotonic ladder (`simple -> medium -> hard/xhigh -> hard/max -> hard/ultra`):
+- **Gate failure, timeout, or recurring bug** -> escalate one rung (`codex-orch escalate` auto-switches to a fresh thread after `>= 2` consecutive failures; pass a Compact Handoff Brief containing goal, modified files, exact failure log, and ruled-out attempts):
   ```bash
-  codex-orch escalate --ticket T1 --dry-run   # preview next rung & doom-loop decision
-  codex-orch escalate --ticket T1 --quota-guard --prompt-file /path/to/handoff_or_review.md
+  codex-orch escalate --ticket T1 --dry-run
+  codex-orch escalate --ticket T1 --verify --checkpoint --quota-guard --prompt-file handoff.md
   ```
-  - **Doom-Loop Protection**: When a ticket hits `>= 2` consecutive failures/timeouts (or `--fresh-thread` is passed), `codex-orch escalate` automatically starts a **fresh Codex thread** instead of piling onto a stuck context. In that case, write a **Compact Handoff Brief** containing ONLY:
-    1. Original goal & acceptance criteria
-    2. Current modified files (`git status --short`)
-    3. Exact failing test/gate error output
-    4. Approaches already tried that failed (do not repeat)
-- **When `APPROVED`**:
-  1. Capture the ticket cost/tier snapshot:
-     ```bash
-     codex-orch report --ticket T1 --format markdown
-     ```
-  2. Update `docs/tasks/<TICKET>-*.md` (`APPROVED`, actual `Model / Effort`, `Escalations`), `docs/BACKLOG.md`, and `docs/REVIEW_LOG.md`.
-  3. Commit cleanly on the feature branch and merge `--no-ff` into the main branch.
-
-## Quota & Observability Reporting
-
-```bash
-codex-orch quota                    # Live Codex CLI remaining quota & reset countdown
-codex-orch report                   # Per-ticket AND per-(model/effort) profile analytics
-codex-orch report --format json     # Machine-readable report
-```
+- **Rollback**: If a round regresses a previous working round, reset inside `.worktrees/<TICKET>` to the prior `checkpoint_commit` SHA recorded in `.agent_runs/<TICKET>/run_<NN>/summary.json`.
+- **Approved**: Merge branch `--no-ff` into `main`, remove worktree (`codex-orch worktree remove --ticket T1`), record `codex-orch report --ticket T1` in `docs/tasks/<TICKET>-*.md`, and update `docs/BACKLOG.md` & `docs/REVIEW_LOG.md`.

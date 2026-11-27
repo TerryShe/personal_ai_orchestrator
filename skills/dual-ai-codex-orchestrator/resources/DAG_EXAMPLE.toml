@@ -1,0 +1,44 @@
+# Example Task Dependency DAG for `codex-orch dag plan|run|status`
+# Independent tasks in the same wave execute concurrently in isolated git worktrees.
+
+[dag]
+name = "example-feature-dag"
+base_ref = "main"
+max_parallel = 2
+auto_verify = true
+auto_checkpoint = true
+auto_merge = false
+quota_guard = true
+
+[[tasks]]
+id = "T1"
+title = "freeze-api-contract"
+tier = "simple"
+prompt_file = "docs/prompts/T1.md"
+depends_on = []
+
+[[tasks]]
+id = "T2"
+title = "backend-implementation"
+tier = "medium"
+prompt_file = "docs/prompts/T2.md"
+depends_on = ["T1"]
+gates = ["lint", "test"]
+
+[[tasks]]
+id = "T3"
+title = "client-implementation"
+tier = "medium"
+prompt_file = "docs/prompts/T3.md"
+depends_on = ["T1"]
+# Optional visual feedback images passed to `codex exec -i`:
+images = []
+gates = ["test"]
+
+[[tasks]]
+id = "T4"
+title = "e2e-integration"
+tier = "hard"
+effort = "xhigh"
+prompt_file = "docs/prompts/T4.md"
+depends_on = ["T2", "T3"]

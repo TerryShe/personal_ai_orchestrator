@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Global, zero-dependency orchestrator CLI for driving local Codex CLI across any repo.
+"""Global, zero-dependency orchestrator CLI (`v1.2.0`) for driving local Codex CLI.
 
 Subcommands:
-  - init:     Bootstrap dual-AI governance docs, project GEMINI.md default rule & .gitignore.
-  - new-task: Scaffold a per-task record under `<repo>/docs/tasks/<TICKET>-<slug>.md`.
-  - run:      Start a new Codex task thread (`codex exec --json`) and capture local run traces.
-  - resume:   Resume an existing Codex thread with review feedback (`codex exec resume --json`).
-  - escalate: Step up one rung on the model/effort ladder (auto fresh-thread on doom loops).
-  - quota:    Probe live local Codex CLI subscription remaining quota via `codex app-server`.
-  - report:   Summarize runs, escalations, duration, token/cache metrics, and per-profile stats.
+  - init:       Bootstrap dual-AI governance docs, `GEMINI.md`, `codex-orch.toml` & `.gitignore`.
+  - new-task:   Scaffold a per-task record under `<repo>/docs/tasks/<TICKET>-<slug>.md`.
+  - worktree:   Manage isolated per-ticket git worktrees (`create`, `list`, `remove`).
+  - run:        Start a Codex task thread (`--tier`, `--worktree`, `--image`, `--verify`, `--checkpoint`).
+  - resume:     Resume an existing Codex thread with review feedback (and optional screenshots).
+  - escalate:   Step up the model/effort ladder (auto fresh-thread on >=2 consecutive failures).
+  - verify:     Run declarative `[gates]` commands deterministically (0 LLM tokens).
+  - checkpoint: Create a `wip(<TICKET>)` rollback commit on a feature branch/worktree.
+  - dag:        Validate, visualize, and run parallel worktree Task DAGs (`validate|plan|run|status|mark-done`).
+  - quota:      Probe live local Codex CLI subscription remaining quota via `codex app-server`.
+  - report:     Summarize runs, escalations, duration, token/cache metrics, and per-profile stats.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import select
 import subprocess
 import sys
 import time
@@ -24,7 +29,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-SKILL_ROOT = Path(__file__).resolve().parent.parent
+# Ensure sibling modules resolve cleanly even when invoked through `~/.local/bin/codex-orch` symlink
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import orch_config
+import orch_dag
+import orch_worktree
+
+SKILL_ROOT = _SCRIPTS_DIR.parent
 RESOURCES_DIR = SKILL_ROOT / "resources"
 DEFAULT_MODELS_CACHE = Path("~/.codex/models_cache.json").expanduser()
 
@@ -35,7 +49,6 @@ TIER_PRESETS: dict[str, tuple[str, str]] = {
     "hard": ("gpt-6.2-astra", "xhigh"),
 }
 
-# Monotonic difficulty escalation ladder: (tier, model, effort)
 ESCALATION_LADDER: tuple[tuple[str, str, str], ...] = (
     ("simple", "gpt-6.2-sol", "xhigh"),
     ("medium", "gpt-6.2-astra", "high"),
@@ -53,9 +66,13 @@ def utc_now_iso() -> str:
 
 
 def resolve_model_and_effort(
-    tier: str | None, model: str | None, effort: str | None
+    tier: str | None,
+    model: str | None,
+    effort: str | None,
+    presets: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[str | None, str | None]:
-    preset_model, preset_effort = TIER_PRESETS[tier] if tier else (None, None)
+    active_presets = presets or TIER_PRESETS
+    preset_model, preset_effort = active_presets[tier] if (tier and tier in active_presets) else (None, None)
     return model or preset_model, effort or preset_effort
 
 
@@ -82,7 +99,6 @@ def next_escalation_step(
                 break
 
     if idx is None:
-        # Unknown/config-default prior run: jump cleanly to hard/xhigh (index 2)
         target_idx = min(len(ESCALATION_LADDER) - 1, 2 + (step_delta - 1))
     else:
         target_idx = min(len(ESCALATION_LADDER) - 1, idx + step_delta)
@@ -148,6 +164,19 @@ def validate_model_and_effort(
     return True, None
 
 
+def validate_images(images: list[str] | None, base_dir: Path | None = None) -> tuple[list[Path], str | None]:
+    resolved: list[Path] = []
+    for raw in images or []:
+        p = Path(raw).expanduser()
+        if not p.is_absolute() and base_dir is not None:
+            p = base_dir / p
+        p = p.resolve()
+        if not p.is_file():
+            return [], f"Image file not found: {raw}"
+        resolved.append(p)
+    return resolved, None
+
+
 def probe_codex_quota(codex_bin: str = "codex", timeout: float = 6.0) -> dict[str, Any]:
     """Query live Codex subscription rate limits via official `codex app-server` JSON-RPC."""
     proc: subprocess.Popen[str] | None = None
@@ -169,8 +198,6 @@ def probe_codex_quota(codex_bin: str = "codex", timeout: float = 6.0) -> dict[st
 
         def read_response(req_id: int) -> dict[str, Any]:
             assert proc is not None and proc.stdout is not None
-            import select
-
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -195,7 +222,7 @@ def probe_codex_quota(codex_bin: str = "codex", timeout: float = 6.0) -> dict[st
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
-                "params": {"clientInfo": {"name": "codex-orch", "version": "1.1.0"}},
+                "params": {"clientInfo": {"name": "codex-orch", "version": "1.2.0"}},
             }
         )
         read_response(1)
@@ -276,10 +303,6 @@ def apply_quota_guard(
     effort: str | None,
     warn_threshold: float = 20.0,
 ) -> tuple[bool, str | None, bool, str | None]:
-    """Evaluate quota before launching heavy runs.
-
-    Returns `(allowed, adjusted_effort, was_capped, warning_message)`.
-    """
     if quota.get("status") == "rate_limited" or quota.get("limit_reached"):
         reset_at = quota.get("next_reset_at") or "unknown"
         return (
@@ -313,7 +336,12 @@ def build_codex_cmd(
     model: str | None = None,
     effort: str | None = None,
     thread_id: str | None = None,
+    images: list[Path] | None = None,
 ) -> list[str]:
+    image_args: list[str] = []
+    for img in images or []:
+        image_args.extend(["-i", str(img)])
+
     if mode == "run":
         cmd = [
             "codex",
@@ -326,6 +354,7 @@ def build_codex_cmd(
             "-o",
             str(last_msg_path),
         ]
+        cmd.extend(image_args)
         if model:
             cmd.extend(["-m", model])
         if effort:
@@ -345,6 +374,7 @@ def build_codex_cmd(
         "-c",
         f'sandbox_mode="{sandbox}"',
     ]
+    cmd.extend(image_args)
     if model:
         cmd.extend(["-m", model])
     if effort:
@@ -445,9 +475,12 @@ def parse_jsonl_events(events_path: Path) -> dict[str, Any]:
     }
 
 
-def read_prompt(prompt_arg: str | None, prompt_file: str | None) -> str:
+def read_prompt(prompt_arg: str | None, prompt_file: str | None, base_dir: Path | None = None) -> str:
     if prompt_file:
-        return Path(prompt_file).read_text(encoding="utf-8")
+        p = Path(prompt_file).expanduser()
+        if not p.is_absolute() and base_dir is not None and not p.exists():
+            p = base_dir / p
+        return p.read_text(encoding="utf-8")
     if prompt_arg:
         return prompt_arg
     if not sys.stdin.isatty():
@@ -463,21 +496,33 @@ def _execute_codex(
     sandbox: str,
     repo_root: Path,
     cwd: Path,
+    cfg: dict[str, Any],
     tier: str | None,
     model: str | None,
     effort: str | None,
     timeout: int,
     thread_id: str | None = None,
+    images: list[str] | None = None,
+    worktree_info: dict[str, Any] | None = None,
+    verify: bool = False,
+    verify_gates: list[str] | None = None,
+    checkpoint: bool = False,
     skip_preflight: bool = False,
     quota_guard: bool = False,
     quota_warn_threshold: float = 20.0,
     extra_meta: dict[str, Any] | None = None,
-) -> int:
+    print_summary: bool = True,
+) -> tuple[int, dict[str, Any]]:
     if not skip_preflight:
         ok, err = validate_model_and_effort(model, effort)
         if not ok:
             print(f"Preflight error: {err}", file=sys.stderr)
-            return 2
+            return 2, {"error": err}
+
+    resolved_images, img_err = validate_images(images, base_dir=repo_root)
+    if img_err:
+        print(f"Preflight error: {img_err}", file=sys.stderr)
+        return 2, {"error": img_err}
 
     quota_capped = False
     quota_remaining: float | None = None
@@ -491,7 +536,7 @@ def _execute_codex(
             if warn_msg:
                 print(warn_msg, file=sys.stderr)
             if not allowed:
-                return 3
+                return 3, {"error": warn_msg}
             effort = adjusted_effort
             quota_capped = was_capped
 
@@ -515,10 +560,13 @@ def _execute_codex(
         model=model,
         effort=effort,
         thread_id=thread_id,
+        images=resolved_images,
     )
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
+    for k, v in (cfg.get("env") or {}).items():
+        env[str(k)] = os.path.expandvars(os.path.expanduser(str(v)))
 
     timed_out = False
     returncode = 0
@@ -551,15 +599,38 @@ def _execute_codex(
         else ""
     )
 
+    verify_report: dict[str, Any] | None = None
+    if verify and (cfg.get("gates") or verify_gates):
+        verify_report = orch_worktree.run_verify_gates(
+            repo_root=repo_root,
+            cwd=cwd,
+            cfg=cfg,
+            ticket=ticket,
+            selected_gates=verify_gates or None,
+        )
+
+    checkpoint_info: dict[str, Any] | None = None
+    if checkpoint:
+        profile_lbl = _fmt_profile(model, effort)
+        checkpoint_info = orch_worktree.create_checkpoint_commit(
+            cwd=cwd,
+            ticket=ticket,
+            label=f"{run_dir.name} ({profile_lbl})",
+        )
+
     summary: dict[str, Any] = {
         "ticket": ticket,
         "mode": mode,
         "tier": tier,
         "model": model,
         "effort": effort,
+        "images": [str(p) for p in resolved_images],
         "quota_capped": quota_capped,
         "quota_remaining_percent": quota_remaining,
         "repo_root": str(repo_root),
+        "cwd": str(cwd),
+        "worktree_path": worktree_info["worktree_path"] if worktree_info else None,
+        "branch": orch_worktree.current_branch(cwd),
         "run_dir": str(run_dir.relative_to(repo_root)),
         "started_at": started_at,
         "finished_at": finished_at,
@@ -572,7 +643,9 @@ def _execute_codex(
         "turns_completed": parsed["turns_completed"],
         "usage": parsed["usage"],
         "errors": parsed["errors"],
-        "git_status_after": git_diff_stat(repo_root),
+        "verify_passed": verify_report["passed"] if verify_report is not None else None,
+        "checkpoint_commit": checkpoint_info.get("commit") if checkpoint_info else None,
+        "git_status_after": git_diff_stat(cwd),
         "last_message_preview": last_msg[:1500],
     }
     if extra_meta:
@@ -586,33 +659,95 @@ def _execute_codex(
         json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
 
-    print(json.dumps(summary, indent=2, ensure_ascii=False))
-    return returncode
+    if print_summary:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+
+    effective_rc = returncode
+    if effective_rc == 0 and verify_report is not None and not verify_report["passed"]:
+        effective_rc = 1
+    return effective_rc, summary
+
+
+def _resolve_exec_cwd(
+    repo_root: Path,
+    ticket: str,
+    cfg: dict[str, Any],
+    cd_arg: str | None,
+    use_worktree_arg: bool | None,
+    branch_arg: str | None = None,
+    base_ref_arg: str | None = None,
+) -> tuple[Path, dict[str, Any] | None]:
+    if cd_arg:
+        return Path(cd_arg).expanduser().resolve(), None
+
+    existing_wt = orch_worktree.worktree_path_for(repo_root, ticket, cfg)
+    use_wt = use_worktree_arg if use_worktree_arg is not None else bool((cfg.get("defaults") or {}).get("worktree", False))
+    if use_wt or (existing_wt.exists() and (existing_wt / ".git").exists()):
+        wt = orch_worktree.ensure_worktree(
+            repo_root=repo_root,
+            ticket=ticket,
+            cfg=cfg,
+            branch=branch_arg,
+            base_ref=base_ref_arg,
+        )
+        return Path(wt["worktree_path"]), wt
+    return repo_root, None
 
 
 def run_codex(args: argparse.Namespace) -> int:
     repo_root = resolve_repo_root(args.repo)
-    cwd = Path(args.cd).expanduser().resolve() if args.cd else repo_root
-    prompt_text = read_prompt(args.prompt, args.prompt_file)
-    resolved_model, resolved_effort = resolve_model_and_effort(
-        args.tier, args.model, args.effort
+    cfg = orch_config.load_project_config(repo_root)
+    defaults = cfg.get("defaults") or {}
+    presets = orch_config.get_tier_presets(cfg)
+
+    cwd, wt_info = _resolve_exec_cwd(
+        repo_root=repo_root,
+        ticket=args.ticket,
+        cfg=cfg,
+        cd_arg=args.cd,
+        use_worktree_arg=True if args.worktree else None,
+        branch_arg=getattr(args, "branch", None),
+        base_ref_arg=getattr(args, "base_ref", None),
     )
-    return _execute_codex(
+
+    prompt_text = read_prompt(args.prompt, args.prompt_file, base_dir=repo_root)
+    resolved_model, resolved_effort = resolve_model_and_effort(
+        args.tier, args.model, args.effort, presets=presets
+    )
+    sandbox = args.sandbox or str(defaults.get("sandbox") or "workspace-write")
+    timeout = args.timeout if args.timeout is not None else int(defaults.get("timeout") or 900)
+    verify = bool(args.verify or defaults.get("verify", False))
+    checkpoint = bool(args.checkpoint or defaults.get("checkpoint", False))
+    quota_guard = bool(args.quota_guard or defaults.get("quota_guard", False))
+    threshold = (
+        args.quota_warn_threshold
+        if args.quota_warn_threshold is not None
+        else float(defaults.get("quota_warn_threshold") or 20.0)
+    )
+
+    rc, _ = _execute_codex(
         ticket=args.ticket,
         mode=args.mode,
         prompt_text=prompt_text,
-        sandbox=args.sandbox,
+        sandbox=sandbox,
         repo_root=repo_root,
         cwd=cwd,
+        cfg=cfg,
         tier=args.tier,
         model=resolved_model,
         effort=resolved_effort,
-        timeout=args.timeout,
+        timeout=timeout,
         thread_id=getattr(args, "thread_id", None),
+        images=args.image,
+        worktree_info=wt_info,
+        verify=verify,
+        verify_gates=args.gate,
+        checkpoint=checkpoint,
         skip_preflight=args.skip_preflight,
-        quota_guard=args.quota_guard,
-        quota_warn_threshold=args.quota_warn_threshold,
+        quota_guard=quota_guard,
+        quota_warn_threshold=threshold,
     )
+    return rc
 
 
 def _load_ticket_runs(ticket: str, runs_dir: Path) -> list[dict[str, Any]]:
@@ -645,7 +780,7 @@ def plan_escalation(
 
     consecutive_failures = 0
     for rec in reversed(runs):
-        if rec.get("timed_out") or (rec.get("exit_code") not in (0, None)):
+        if rec.get("timed_out") or (rec.get("exit_code") not in (0, None)) or rec.get("verify_passed") is False:
             consecutive_failures += 1
         else:
             break
@@ -684,6 +819,8 @@ def plan_escalation(
 
 def cmd_escalate(args: argparse.Namespace) -> int:
     repo_root = resolve_repo_root(args.repo)
+    cfg = orch_config.load_project_config(repo_root)
+    defaults = cfg.get("defaults") or {}
     runs_dir = Path(args.runs_dir).expanduser().resolve() if args.runs_dir else (repo_root / ".agent_runs")
     try:
         plan = plan_escalation(
@@ -700,24 +837,47 @@ def cmd_escalate(args: argparse.Namespace) -> int:
         print(json.dumps(plan, indent=2, ensure_ascii=False))
         return 0
 
-    prompt_text = read_prompt(args.prompt, args.prompt_file)
-    cwd = Path(args.cd).expanduser().resolve() if args.cd else repo_root
+    cwd, wt_info = _resolve_exec_cwd(
+        repo_root=repo_root,
+        ticket=args.ticket,
+        cfg=cfg,
+        cd_arg=args.cd,
+        use_worktree_arg=True if args.worktree else None,
+    )
+    prompt_text = read_prompt(args.prompt, args.prompt_file, base_dir=repo_root)
     target = plan["target"]
-    return _execute_codex(
+    sandbox = args.sandbox or str(defaults.get("sandbox") or "workspace-write")
+    timeout = args.timeout if args.timeout is not None else int(defaults.get("timeout") or 900)
+    verify = bool(args.verify or defaults.get("verify", False))
+    checkpoint = bool(args.checkpoint or defaults.get("checkpoint", False))
+    quota_guard = bool(args.quota_guard or defaults.get("quota_guard", False))
+    threshold = (
+        args.quota_warn_threshold
+        if args.quota_warn_threshold is not None
+        else float(defaults.get("quota_warn_threshold") or 20.0)
+    )
+
+    rc, _ = _execute_codex(
         ticket=args.ticket,
         mode=plan["mode"],
         prompt_text=prompt_text,
-        sandbox=args.sandbox,
+        sandbox=sandbox,
         repo_root=repo_root,
         cwd=cwd,
+        cfg=cfg,
         tier=target["tier"],
         model=target["model"],
         effort=target["effort"],
-        timeout=args.timeout,
+        timeout=timeout,
         thread_id=plan["thread_id"],
+        images=args.image,
+        worktree_info=wt_info,
+        verify=verify,
+        verify_gates=args.gate,
+        checkpoint=checkpoint,
         skip_preflight=args.skip_preflight,
-        quota_guard=args.quota_guard,
-        quota_warn_threshold=args.quota_warn_threshold,
+        quota_guard=quota_guard,
+        quota_warn_threshold=threshold,
         extra_meta={
             "escalated": True,
             "escalated_from": plan["previous"],
@@ -725,6 +885,252 @@ def cmd_escalate(args: argparse.Namespace) -> int:
             "doom_loop_detected": plan["doom_loop_detected"],
         },
     )
+    return rc
+
+
+def cmd_worktree(args: argparse.Namespace) -> int:
+    repo_root = resolve_repo_root(args.repo)
+    cfg = orch_config.load_project_config(repo_root)
+    try:
+        if args.wt_action == "create":
+            info = orch_worktree.ensure_worktree(
+                repo_root=repo_root,
+                ticket=args.ticket,
+                cfg=cfg,
+                branch=args.branch,
+                base_ref=args.base_ref,
+                run_setup=not args.no_setup,
+            )
+            print(json.dumps(info, indent=2, ensure_ascii=False))
+            return 0
+        if args.wt_action == "list":
+            entries = orch_worktree.list_worktrees(repo_root, cfg)
+            print(json.dumps(entries, indent=2, ensure_ascii=False))
+            return 0
+        if args.wt_action == "remove":
+            info = orch_worktree.remove_worktree(
+                repo_root=repo_root,
+                ticket=args.ticket,
+                cfg=cfg,
+                force=args.force,
+                delete_branch=args.delete_branch,
+            )
+            print(json.dumps(info, indent=2, ensure_ascii=False))
+            return 0
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    repo_root = resolve_repo_root(args.repo)
+    cfg = orch_config.load_project_config(repo_root)
+    if args.cwd:
+        cwd = Path(args.cwd).expanduser().resolve()
+    elif args.ticket:
+        wt = orch_worktree.worktree_path_for(repo_root, args.ticket, cfg)
+        cwd = wt if (wt.exists() and (wt / ".git").exists()) else repo_root
+    else:
+        cwd = repo_root
+
+    try:
+        report = orch_worktree.run_verify_gates(
+            repo_root=repo_root,
+            cwd=cwd,
+            cfg=cfg,
+            ticket=args.ticket,
+            selected_gates=args.gate or None,
+            timeout=args.timeout,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.checkpoint and args.ticket and report["passed"]:
+        report["checkpoint"] = orch_worktree.create_checkpoint_commit(
+            cwd=cwd, ticket=args.ticket, label="verified"
+        )
+
+    if args.format == "json":
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(orch_worktree.format_verify_markdown(report))
+    return 0 if report["passed"] else 1
+
+
+def cmd_checkpoint(args: argparse.Namespace) -> int:
+    repo_root = resolve_repo_root(args.repo)
+    cfg = orch_config.load_project_config(repo_root)
+    if args.cwd:
+        cwd = Path(args.cwd).expanduser().resolve()
+    else:
+        wt = orch_worktree.worktree_path_for(repo_root, args.ticket, cfg)
+        cwd = wt if (wt.exists() and (wt / ".git").exists()) else repo_root
+    try:
+        info = orch_worktree.create_checkpoint_commit(
+            cwd=cwd, ticket=args.ticket, label=args.label
+        )
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(info, indent=2, ensure_ascii=False))
+    return 0 if info.get("created") or info.get("skipped_reason") == "Working tree clean." else 1
+
+
+def cmd_dag(args: argparse.Namespace) -> int:
+    repo_root = resolve_repo_root(args.repo)
+    cfg = orch_config.load_project_config(repo_root)
+    dag_file = Path(args.dag_file).expanduser()
+    if not dag_file.is_absolute() and not dag_file.exists():
+        dag_file = repo_root / dag_file
+
+    try:
+        dag = orch_dag.load_dag_spec(dag_file)
+        waves = orch_dag.compute_waves(dag)
+    except (FileNotFoundError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        print(f"DAG error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.dag_action == "validate":
+        issues: list[str] = []
+        for t in dag["tasks"]:
+            if not t.get("prompt") and not t.get("prompt_file"):
+                issues.append(f"Task '{t['id']}' has neither `prompt` nor `prompt_file`.")
+            if t.get("prompt_file"):
+                pf = Path(t["prompt_file"]).expanduser()
+                if not pf.is_absolute():
+                    pf = repo_root / pf
+                if not pf.is_file():
+                    issues.append(f"Task '{t['id']}' prompt_file not found: {t['prompt_file']}")
+            _, img_err = validate_images(t.get("images"), base_dir=repo_root)
+            if img_err:
+                issues.append(f"Task '{t['id']}': {img_err}")
+        out = {
+            "valid": not issues,
+            "dag_name": dag["name"],
+            "task_count": len(dag["tasks"]),
+            "wave_count": len(waves),
+            "waves": [[t["id"] for t in w] for w in waves],
+            "issues": issues,
+        }
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0 if not issues else 1
+
+    if args.dag_action == "plan":
+        state_file = orch_dag.dag_state_path(repo_root, dag["name"])
+        state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.is_file() else None
+        if args.format == "mermaid":
+            print(orch_dag.format_dag_mermaid(dag, state=state))
+        elif args.format == "json":
+            print(
+                json.dumps(
+                    {
+                        "dag": dag["name"],
+                        "base_ref": dag["base_ref"],
+                        "max_parallel": dag["max_parallel"],
+                        "waves": [[t["id"] for t in w] for w in waves],
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            print(orch_dag.format_dag_plan_markdown(dag, state=state))
+        return 0
+
+    if args.dag_action == "status":
+        state = orch_dag.load_or_init_state(repo_root, dag, reset=False)
+        if args.format == "json":
+            print(json.dumps(state, indent=2, ensure_ascii=False))
+        else:
+            print(orch_dag.format_dag_plan_markdown(dag, state=state))
+        return 0
+
+    if args.dag_action == "mark-done":
+        state = orch_dag.load_or_init_state(repo_root, dag, reset=False)
+        if args.task not in state["tasks"]:
+            print(f"Error: unknown task '{args.task}' in DAG '{dag['name']}'.", file=sys.stderr)
+            return 2
+        entry = state["tasks"][args.task]
+        if args.merge:
+            branch = entry.get("branch") or f"feat/{slugify(args.task)}"
+            try:
+                entry["merge"] = orch_worktree.merge_branch_into_base(
+                    repo_root=repo_root,
+                    branch=branch,
+                    base_ref=dag["base_ref"],
+                    message=f"merge(dag): {args.task} approved",
+                )
+            except RuntimeError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+        entry["status"] = "DONE"
+        orch_dag.save_state(repo_root, state)
+        print(json.dumps({"task": args.task, **entry}, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.dag_action == "run":
+        if args.dry_run:
+            print(orch_dag.format_dag_plan_markdown(dag))
+            return 0
+
+        defaults = cfg.get("defaults") or {}
+        presets = orch_config.get_tier_presets(cfg)
+        auto_merge = True if args.auto_merge else (False if args.review_gated else dag["auto_merge"])
+
+        def _dag_task_runner(task: dict[str, Any], wt_path: Path) -> dict[str, Any]:
+            prompt_text = read_prompt(task.get("prompt"), task.get("prompt_file"), base_dir=repo_root)
+            model, effort = resolve_model_and_effort(
+                task.get("tier"), task.get("model"), task.get("effort"), presets=presets
+            )
+            rc, summary = _execute_codex(
+                ticket=task["id"],
+                mode="run",
+                prompt_text=prompt_text,
+                sandbox=str(defaults.get("sandbox") or "workspace-write"),
+                repo_root=repo_root,
+                cwd=wt_path,
+                cfg=cfg,
+                tier=task.get("tier"),
+                model=model,
+                effort=effort,
+                timeout=int(task.get("timeout") or defaults.get("timeout") or 900),
+                images=task.get("images"),
+                worktree_info={"worktree_path": str(wt_path)},
+                verify=dag["auto_verify"],
+                verify_gates=task.get("gates") or None,
+                checkpoint=dag["auto_checkpoint"],
+                quota_guard=dag["quota_guard"],
+                quota_warn_threshold=float(defaults.get("quota_warn_threshold") or 20.0),
+                extra_meta={"dag_name": dag["name"]},
+                print_summary=False,
+            )
+            return {
+                "ok": rc == 0,
+                "exit_code": rc,
+                "thread_id": summary.get("thread_id"),
+                "model": summary.get("model"),
+                "effort": summary.get("effort"),
+                "duration_seconds": summary.get("duration_seconds"),
+                "verify_passed": summary.get("verify_passed"),
+                "checkpoint_commit": summary.get("checkpoint_commit"),
+            }
+
+        final_state = orch_dag.execute_dag(
+            repo_root=repo_root,
+            dag=dag,
+            cfg=cfg,
+            task_runner=_dag_task_runner,
+            max_parallel=args.max_parallel,
+            auto_merge=auto_merge,
+            resume=args.resume,
+        )
+        print(orch_dag.format_dag_plan_markdown(dag, state=final_state))
+        failed = any(t.get("status") == "FAILED" for t in final_state["tasks"].values())
+        return 1 if failed else 0
+
+    return 1
 
 
 def _load_run_record(ticket: str, run_dir: Path) -> dict[str, Any] | None:
@@ -788,7 +1194,7 @@ def collect_report(runs_dir: Path, ticket_filter: str | None = None) -> dict[str
 
     if runs_dir.is_dir():
         ticket_dirs = sorted(
-            (p for p in runs_dir.iterdir() if p.is_dir()),
+            (p for p in runs_dir.iterdir() if p.is_dir() and not p.name.startswith("_")),
             key=lambda p: _ticket_sort_key(p.name),
         )
     else:
@@ -859,7 +1265,7 @@ def collect_report(runs_dir: Path, ticket_filter: str | None = None) -> dict[str
                 },
             )
             pstat["runs"] += 1
-            if rec.get("exit_code") == 0 and not is_timeout:
+            if rec.get("exit_code") == 0 and not is_timeout and rec.get("verify_passed") is not False:
                 pstat["succeeded"] += 1
             if is_timeout:
                 pstat["timeouts"] += 1
@@ -1094,22 +1500,25 @@ def init_repo(
     updated: list[str] = []
 
     gitignore = repo_root / ".gitignore"
-    marker = ".agent_runs/"
+    markers = [".agent_runs/", ".worktrees/", "codex-orch.local.toml"]
     if gitignore.exists():
         existing = gitignore.read_text(encoding="utf-8")
         lines = {line.strip() for line in existing.splitlines()}
-        if marker not in lines:
+        missing = [m for m in markers if m not in lines]
+        if missing:
             sep = "" if (not existing or existing.endswith("\n")) else "\n"
+            block = "\n".join(missing)
             gitignore.write_text(
-                f"{existing}{sep}\n# Dual-AI Codex orchestrator local traces\n{marker}\n",
+                f"{existing}{sep}\n# Dual-AI Codex orchestrator local traces & overrides\n{block}\n",
                 encoding="utf-8",
             )
             updated.append(".gitignore")
         else:
             skipped.append(".gitignore")
     else:
+        block = "\n".join(markers)
         gitignore.write_text(
-            f"# Dual-AI Codex orchestrator local traces\n{marker}\n", encoding="utf-8"
+            f"# Dual-AI Codex orchestrator local traces & overrides\n{block}\n", encoding="utf-8"
         )
         created.append(".gitignore")
 
@@ -1120,6 +1529,7 @@ def init_repo(
         skipped.extend(s)
 
     file_map = {
+        "codex-orch.toml": RESOURCES_DIR / "CONFIG_TEMPLATE.toml",
         "docs/tasks/TEMPLATE.md": RESOURCES_DIR / "TASK_TEMPLATE.md",
         "docs/ORCHESTRATION.md": RESOURCES_DIR / "ORCHESTRATION_TEMPLATE.md",
         "docs/BACKLOG.md": RESOURCES_DIR / "BACKLOG_TEMPLATE.md",
@@ -1222,13 +1632,41 @@ def _add_exec_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--prompt", help="Inline prompt text")
     parser.add_argument("--prompt-file", help="Path to prompt markdown file")
     parser.add_argument(
+        "-i",
+        "--image",
+        action="append",
+        default=[],
+        help="Attach screenshot/image file(s) to Codex (`codex exec -i`, repeatable)",
+    )
+    parser.add_argument(
         "--sandbox",
-        default="workspace-write",
         choices=["read-only", "workspace-write", "danger-full-access"],
+        help="Sandbox policy (defaults to codex-orch.toml or workspace-write)",
     )
     parser.add_argument("--repo", help="Target repository root (defaults to current Git root)")
-    parser.add_argument("--cd", help="Working directory override (defaults to repo root)")
-    parser.add_argument("--timeout", type=int, default=900, help="Timeout in seconds")
+    parser.add_argument("--cd", help="Working directory override (defaults to repo or ticket worktree)")
+    parser.add_argument(
+        "--worktree",
+        action="store_true",
+        help="Run inside an isolated git worktree under `.worktrees/<TICKET>`",
+    )
+    parser.add_argument(
+        "--verify",
+        action="store_true",
+        help="Run configured `[gates]` deterministically (0 LLM tokens) after Codex completes",
+    )
+    parser.add_argument(
+        "--gate",
+        action="append",
+        default=[],
+        help="Restrict `--verify` to specific gate name(s) (repeatable)",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        action="store_true",
+        help="Create a `wip(<TICKET>)` rollback commit on the feature branch after the run",
+    )
+    parser.add_argument("--timeout", type=int, help="Timeout in seconds (default: 900)")
     parser.add_argument(
         "--skip-preflight",
         action="store_true",
@@ -1242,7 +1680,6 @@ def _add_exec_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--quota-warn-threshold",
         type=float,
-        default=20.0,
         help="Remaining percent threshold for --quota-guard warnings/capping (default: 20.0)",
     )
 
@@ -1250,12 +1687,12 @@ def _add_exec_common_args(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codex-orch",
-        description="Global orchestrator CLI for driving local Codex CLI across any repository.",
+        description="Global orchestrator CLI (v1.2.0) for driving local Codex CLI across any repository.",
     )
     sub = parser.add_subparsers(dest="mode", required=True)
 
     p_init = sub.add_parser(
-        "init", help="Bootstrap dual-AI governance docs, project GEMINI.md default rule & .gitignore"
+        "init", help="Bootstrap dual-AI governance docs, GEMINI.md, codex-orch.toml & .gitignore"
     )
     p_init.add_argument("--repo", help="Target repository root (defaults to current Git root)")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing governance docs")
@@ -1265,34 +1702,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip creating/updating project GEMINI.md always-on dual-AI rule",
     )
 
+    p_wt = sub.add_parser("worktree", help="Manage isolated per-ticket git worktrees")
+    p_wt.add_argument("--repo", help="Target repository root")
+    wt_sub = p_wt.add_subparsers(dest="wt_action", required=True)
+    p_wt_c = wt_sub.add_parser("create", help="Create (or reuse) a ticket worktree & run setup hooks")
+    p_wt_c.add_argument("--ticket", required=True)
+    p_wt_c.add_argument("--branch", help="Branch name (default: feat/<ticket>)")
+    p_wt_c.add_argument("--base-ref", help="Base ref/commit (default: HEAD or config)")
+    p_wt_c.add_argument("--no-setup", action="store_true", help="Skip `[worktree].setup` hooks")
+    wt_sub.add_parser("list", help="List active git worktrees and dirty file counts")
+    p_wt_r = wt_sub.add_parser("remove", help="Remove a ticket worktree")
+    p_wt_r.add_argument("--ticket", required=True)
+    p_wt_r.add_argument("--delete-branch", action="store_true", help="Also delete the ticket branch")
+    p_wt_r.add_argument("--force", action="store_true", help="Force removal even if dirty")
+
     p_run = sub.add_parser("run", help="Start a new Codex task thread")
     _add_exec_common_args(p_run)
+    p_run.add_argument("--branch", help="Branch name when using --worktree")
+    p_run.add_argument("--base-ref", help="Base ref when using --worktree")
     p_run.add_argument(
         "--tier",
         choices=tuple(TIER_PRESETS.keys()),
         help="Difficulty preset: simple=gpt-6.2-sol(xhigh), medium=gpt-6.2-astra(high), hard=gpt-6.2-astra(xhigh; override with --effort max|ultra)",
     )
     p_run.add_argument("--model", help="Explicit Codex model slug override")
-    p_run.add_argument(
-        "--effort",
-        choices=EFFORT_LEVELS,
-        help="Explicit Codex model_reasoning_effort override",
-    )
+    p_run.add_argument("--effort", choices=EFFORT_LEVELS, help="Explicit reasoning effort override")
 
     p_resume = sub.add_parser("resume", help="Resume a Codex thread with review feedback")
     _add_exec_common_args(p_resume)
     p_resume.add_argument("--thread-id", required=True, help="Codex session thread_id")
-    p_resume.add_argument(
-        "--tier",
-        choices=tuple(TIER_PRESETS.keys()),
-        help="Difficulty preset override for this resume round",
-    )
+    p_resume.add_argument("--tier", choices=tuple(TIER_PRESETS.keys()))
     p_resume.add_argument("--model", help="Explicit Codex model slug override")
-    p_resume.add_argument(
-        "--effort",
-        choices=EFFORT_LEVELS,
-        help="Explicit Codex model_reasoning_effort override",
-    )
+    p_resume.add_argument("--effort", choices=EFFORT_LEVELS, help="Explicit reasoning effort override")
 
     p_esc = sub.add_parser(
         "escalate",
@@ -1305,45 +1746,79 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Start a fresh Codex thread with a compact handoff brief instead of resuming",
     )
-    p_esc.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Print the planned escalation rung and thread strategy without running Codex",
-    )
+    p_esc.add_argument("--dry-run", action="store_true", help="Preview escalation plan without running")
     p_esc.add_argument("--runs-dir", help="Override .agent_runs directory")
 
+    p_ver = sub.add_parser("verify", help="Run declarative `[gates]` deterministically (0 LLM tokens)")
+    p_ver.add_argument("--ticket", help="Ticket ID (auto-selects its worktree if present)")
+    p_ver.add_argument("--gate", action="append", default=[], help="Specific gate(s) to run")
+    p_ver.add_argument("--repo", help="Target repository root")
+    p_ver.add_argument("--cwd", help="Explicit directory to run gates in")
+    p_ver.add_argument("--timeout", type=int, help="Per-gate timeout in seconds")
+    p_ver.add_argument("--checkpoint", action="store_true", help="Create checkpoint commit if gates pass")
+    p_ver.add_argument("--format", default="markdown", choices=["markdown", "json"])
+
+    p_cp = sub.add_parser("checkpoint", help="Create a rollback `wip(<TICKET>)` commit on feature branch")
+    p_cp.add_argument("--ticket", required=True)
+    p_cp.add_argument("--label", default="checkpoint", help="Short checkpoint label")
+    p_cp.add_argument("--repo", help="Target repository root")
+    p_cp.add_argument("--cwd", help="Explicit directory override")
+
+    p_dag = sub.add_parser("dag", help="Validate, plan, and run parallel worktree Task DAGs")
+    p_dag.add_argument("--repo", help="Target repository root")
+    dag_sub = p_dag.add_subparsers(dest="dag_action", required=True)
+    for act in ("validate", "plan", "status", "run", "mark-done"):
+        p_a = dag_sub.add_parser(act, help=f"DAG action: {act}")
+        p_a.add_argument("dag_file", help="Path to DAG `.toml` or `.json` file")
+        if act == "plan":
+            p_a.add_argument("--format", default="markdown", choices=["markdown", "mermaid", "json"])
+        elif act == "status":
+            p_a.add_argument("--format", default="markdown", choices=["markdown", "json"])
+        elif act == "run":
+            p_a.add_argument("--max-parallel", type=int, help="Override max parallel Codex workers")
+            p_a.add_argument(
+                "--auto-merge",
+                action="store_true",
+                help="Auto-merge passing worktree branches into base_ref to unlock downstream waves",
+            )
+            p_a.add_argument(
+                "--review-gated",
+                action="store_true",
+                help="Stop completed tasks at AWAITING_REVIEW before unlocking downstream waves",
+            )
+            p_a.add_argument("--resume", action="store_true", help="Resume from saved DAG state")
+            p_a.add_argument("--dry-run", action="store_true", help="Print wave plan without executing")
+        elif act == "mark-done":
+            p_a.add_argument("--task", required=True, help="Task ID to mark DONE after review")
+            p_a.add_argument(
+                "--merge",
+                action="store_true",
+                help="Also merge the task branch into DAG base_ref with --no-ff",
+            )
+
     p_quota = sub.add_parser("quota", help="Probe live Codex CLI subscription remaining quota")
-    p_quota.add_argument(
-        "--format", default="markdown", choices=["markdown", "json"], help="Output format"
-    )
-    p_quota.add_argument("--codex-bin", default="codex", help="Path to codex binary")
-    p_quota.add_argument("--timeout", type=float, default=6.0, help="RPC timeout seconds")
-    p_quota.add_argument(
-        "--warn-threshold", type=float, default=20.0, help="Low-quota warning threshold %"
-    )
+    p_quota.add_argument("--format", default="markdown", choices=["markdown", "json"])
+    p_quota.add_argument("--codex-bin", default="codex")
+    p_quota.add_argument("--timeout", type=float, default=6.0)
+    p_quota.add_argument("--warn-threshold", type=float, default=20.0)
 
     p_report = sub.add_parser(
         "report", help="Summarize Codex run duration, escalations, and token/cache metrics"
     )
     p_report.add_argument("--ticket", help="Optional ticket filter (e.g. T2)")
-    p_report.add_argument(
-        "--format",
-        default="markdown",
-        choices=["markdown", "json"],
-        help="Output format (default: markdown)",
-    )
-    p_report.add_argument("--repo", help="Target repository root (defaults to current Git root)")
+    p_report.add_argument("--format", default="markdown", choices=["markdown", "json"])
+    p_report.add_argument("--repo", help="Target repository root")
     p_report.add_argument("--runs-dir", help="Override .agent_runs directory")
 
     p_new = sub.add_parser("new-task", help="Scaffold a per-task sheet under docs/tasks/")
-    p_new.add_argument("--ticket", required=True, help="Ticket ID (e.g. T1)")
-    p_new.add_argument("--title", required=True, help="Short task title (ASCII slug recommended)")
-    p_new.add_argument("--milestone", default="M1", help="Milestone ID (default: M1)")
-    p_new.add_argument("--branch", help="Feature branch name (defaults to feat/<ticket>-<slug>)")
-    p_new.add_argument("--worker", default="Codex", help="Assigned worker (default: Codex)")
-    p_new.add_argument("--repo", help="Target repository root (defaults to current Git root)")
-    p_new.add_argument("--tasks-dir", help="Override docs/tasks directory")
-    p_new.add_argument("--force", action="store_true", help="Overwrite existing task file")
+    p_new.add_argument("--ticket", required=True)
+    p_new.add_argument("--title", required=True)
+    p_new.add_argument("--milestone", default="M1")
+    p_new.add_argument("--branch")
+    p_new.add_argument("--worker", default="Codex")
+    p_new.add_argument("--repo")
+    p_new.add_argument("--tasks-dir")
+    p_new.add_argument("--force", action="store_true")
 
     return parser
 
@@ -1351,19 +1826,23 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    if args.mode == "init":
-        return cmd_init(args)
-    if args.mode in ("run", "resume"):
-        return run_codex(args)
-    if args.mode == "escalate":
-        return cmd_escalate(args)
-    if args.mode == "quota":
-        return cmd_quota(args)
-    if args.mode == "report":
-        return cmd_report(args)
-    if args.mode == "new-task":
-        return cmd_new_task(args)
-    raise SystemExit(f"Unknown mode: {args.mode}")
+    handlers = {
+        "init": cmd_init,
+        "worktree": cmd_worktree,
+        "run": run_codex,
+        "resume": run_codex,
+        "escalate": cmd_escalate,
+        "verify": cmd_verify,
+        "checkpoint": cmd_checkpoint,
+        "dag": cmd_dag,
+        "quota": cmd_quota,
+        "report": cmd_report,
+        "new-task": cmd_new_task,
+    }
+    fn = handlers.get(args.mode)
+    if fn is None:
+        raise SystemExit(f"Unknown mode: {args.mode}")
+    return fn(args)
 
 
 if __name__ == "__main__":

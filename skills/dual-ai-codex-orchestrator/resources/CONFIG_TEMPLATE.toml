@@ -1,0 +1,41 @@
+# Project configuration for `codex-orch` (commit to Git for multi-machine sharing).
+# Machine-specific overrides (custom JDK/SDK paths, timeouts, quota thresholds) belong in
+# `codex-orch.local.toml`, which is git-ignored automatically.
+
+[defaults]
+sandbox = "workspace-write"
+timeout = 900
+worktree = false
+verify = false
+checkpoint = false
+quota_guard = false
+quota_warn_threshold = 20.0
+gate_timeout = 300
+
+[env]
+# Example:
+# PYTHONUNBUFFERED = "1"
+
+[worktree]
+dir = ".worktrees"
+base_ref = "HEAD"
+# Commands run inside a newly created worktree (e.g., link .venv or copy local.properties):
+setup = []
+
+[gates]
+# Deterministic 0-token verification commands executed by `codex-orch verify`:
+# lint = "ruff check src tests"
+# test = "pytest -q"
+# build = "./gradlew assembleDebug"
+
+[tiers.simple]
+model = "gpt-6.2-sol"
+effort = "xhigh"
+
+[tiers.medium]
+model = "gpt-6.2-astra"
+effort = "high"
+
+[tiers.hard]
+model = "gpt-6.2-astra"
+effort = "xhigh"
