@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run unit tests
+        run: make test
+      - name: Smoke test install --copy in temp HOME
+        run: |
+          TMP_HOME="$(mktemp -d)"
+          HOME="$TMP_HOME" PATH="$TMP_HOME/.local/bin:$PATH" ./install.sh --copy
+          HOME="$TMP_HOME" "$TMP_HOME/.local/bin/codex-orch" --help
+          HOME="$TMP_HOME" ./uninstall.sh

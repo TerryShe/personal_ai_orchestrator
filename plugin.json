@@ -1,0 +1,11 @@
+{
+  "name": "dual-ai-codex-orchestrator",
+  "displayName": "Dual-AI Codex Orchestrator",
+  "version": "1.1.0",
+  "description": "Engineering-grade dual-AI workflow where Antigravity acts as Master Controller/Architect/Reviewer and drives the local Codex CLI via codex-orch with tiered model/effort routing, escalation ladders, quota guards, per-task records, and automated review-resume loops.",
+  "suggestedPrompts": [
+    "Initialize dual-AI Codex orchestration in this repository",
+    "Plan and dispatch the next feature ticket to local Codex with automated review",
+    "Show the Codex quota status and task cost/tier report for this project"
+  ]
+}
