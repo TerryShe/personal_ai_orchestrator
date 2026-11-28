@@ -1,11 +1,12 @@
 {
   "name": "dual-ai-codex-orchestrator",
   "displayName": "Dual-AI Codex Orchestrator",
-  "version": "1.2.0",
-  "description": "Engineering-grade dual-AI workflow where Antigravity acts as Master Controller/Architect/Reviewer and drives local Codex CLI via codex-orch with Git worktree isolation, declarative TOML setup/gates, 0-token verify & checkpoints, screenshot feedback (--image), parallel Task DAG execution, tiered routing, and quota guards.",
+  "version": "1.3.0",
+  "description": "Adaptive multi-AI engineering & research orchestration plugin (Antigravity + local Codex CLI + pre-wired Claude CLI adapter) featuring 3 project profiles (engineering/research/hybrid), blind anti-sycophancy Council vetting, Git worktree isolation, 0-token TOML gates, checkpoints, screenshot feedback (--image), and parallel Task DAG execution.",
   "suggestedPrompts": [
-    "Initialize dual-AI Codex orchestration in this repository",
+    "Initialize orchestration in this repository (engineering, research, or hybrid profile)",
+    "Vet this research idea or architecture proposal using the Research Council",
     "Plan a parallel Task DAG and dispatch independent tickets in isolated worktrees",
-    "Show the Codex quota status and task cost/tier report for this project"
+    "Show available AI providers, Codex quota status, and task cost report"
   ]
 }

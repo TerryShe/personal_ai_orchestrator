@@ -35,7 +35,9 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 import orch_config
+import orch_council
 import orch_dag
+import orch_providers
 import orch_worktree
 
 SKILL_ROOT = _SCRIPTS_DIR.parent
@@ -1458,13 +1460,20 @@ def create_task_sheet(
 
 
 def _apply_gemini_rule(
-    repo_root: Path, force: bool
+    repo_root: Path, force: bool, profile: str = "engineering"
 ) -> tuple[list[str], list[str], list[str]]:
     created: list[str] = []
     updated: list[str] = []
     skipped: list[str] = []
 
-    rule_block = (RESOURCES_DIR / "GEMINI_RULE_TEMPLATE.md").read_text(encoding="utf-8").strip()
+    template_name = {
+        "research": "GEMINI_RULE_RESEARCH_TEMPLATE.md",
+        "hybrid": "GEMINI_RULE_HYBRID_TEMPLATE.md",
+    }.get(profile, "GEMINI_RULE_TEMPLATE.md")
+    template_path = RESOURCES_DIR / template_name
+    if not template_path.is_file():
+        template_path = RESOURCES_DIR / "GEMINI_RULE_TEMPLATE.md"
+    rule_block = template_path.read_text(encoding="utf-8").strip()
     dest = repo_root / "GEMINI.md"
     if not dest.exists():
         dest.write_text(f"# Project Agent Rules\n\n{rule_block}\n", encoding="utf-8")
@@ -1493,8 +1502,16 @@ def _apply_gemini_rule(
 
 
 def init_repo(
-    repo_root: Path, force: bool = False, enable_default_rule: bool = True
+    repo_root: Path,
+    force: bool = False,
+    enable_default_rule: bool = True,
+    profile: str = "engineering",
 ) -> dict[str, Any]:
+    if profile not in orch_config.VALID_PROFILES:
+        raise ValueError(
+            f"Unsupported profile '{profile}'. Expected one of {orch_config.VALID_PROFILES}."
+        )
+
     created: list[str] = []
     skipped: list[str] = []
     updated: list[str] = []
@@ -1523,18 +1540,32 @@ def init_repo(
         created.append(".gitignore")
 
     if enable_default_rule:
-        c, u, s = _apply_gemini_rule(repo_root, force=force)
+        c, u, s = _apply_gemini_rule(repo_root, force=force, profile=profile)
         created.extend(c)
         updated.extend(u)
         skipped.extend(s)
 
-    file_map = {
-        "codex-orch.toml": RESOURCES_DIR / "CONFIG_TEMPLATE.toml",
-        "docs/tasks/TEMPLATE.md": RESOURCES_DIR / "TASK_TEMPLATE.md",
-        "docs/ORCHESTRATION.md": RESOURCES_DIR / "ORCHESTRATION_TEMPLATE.md",
-        "docs/BACKLOG.md": RESOURCES_DIR / "BACKLOG_TEMPLATE.md",
-        "docs/REVIEW_LOG.md": RESOURCES_DIR / "REVIEW_LOG_TEMPLATE.md",
-    }
+    cfg_dest = repo_root / "codex-orch.toml"
+    if cfg_dest.exists() and not force:
+        skipped.append("codex-orch.toml")
+    else:
+        cfg_text = (RESOURCES_DIR / "CONFIG_TEMPLATE.toml").read_text(encoding="utf-8")
+        cfg_text = cfg_text.replace('profile = "engineering"', f'profile = "{profile}"', 1)
+        cfg_dest.write_text(cfg_text, encoding="utf-8")
+        created.append("codex-orch.toml")
+
+    file_map: dict[str, Path] = {}
+    if profile in ("engineering", "hybrid"):
+        file_map.update(
+            {
+                "docs/tasks/TEMPLATE.md": RESOURCES_DIR / "TASK_TEMPLATE.md",
+                "docs/ORCHESTRATION.md": RESOURCES_DIR / "ORCHESTRATION_TEMPLATE.md",
+                "docs/BACKLOG.md": RESOURCES_DIR / "BACKLOG_TEMPLATE.md",
+                "docs/REVIEW_LOG.md": RESOURCES_DIR / "REVIEW_LOG_TEMPLATE.md",
+            }
+        )
+    if profile in ("research", "hybrid"):
+        file_map["docs/research/IDEA_TEMPLATE.md"] = RESOURCES_DIR / "IDEA_TEMPLATE.md"
 
     for rel_dest, src in file_map.items():
         dest = repo_root / rel_dest
@@ -1547,6 +1578,7 @@ def init_repo(
 
     return {
         "repo_root": str(repo_root),
+        "profile": profile,
         "created": created,
         "updated": updated,
         "skipped": skipped,
@@ -1559,9 +1591,98 @@ def cmd_init(args: argparse.Namespace) -> int:
         repo_root=repo_root,
         force=args.force,
         enable_default_rule=not args.no_default_rule,
+        profile=args.profile,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
+
+
+def cmd_providers(args: argparse.Namespace) -> int:
+    repo_root = resolve_repo_root(args.repo)
+    cfg = orch_config.load_project_config(repo_root)
+    providers = orch_providers.detect_providers(cfg)
+    if args.format == "json":
+        print(
+            json.dumps(
+                {
+                    "repo_root": str(repo_root),
+                    "profile": orch_config.get_project_profile(cfg),
+                    "auto_route": bool((cfg.get("project") or {}).get("auto_route", True)),
+                    "roles": cfg.get("roles") or {},
+                    "providers": providers,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+    else:
+        print(orch_providers.format_providers_markdown(cfg, providers))
+    return 0
+
+
+def cmd_council(args: argparse.Namespace) -> int:
+    repo_root = resolve_repo_root(args.repo)
+    cfg = orch_config.load_project_config(repo_root)
+    try:
+        pitch_text = read_prompt(args.pitch, args.pitch_file, base_dir=repo_root)
+        critics = orch_council.resolve_critics(args.critics, cfg)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Council error: {exc}", file=sys.stderr)
+        return 2
+
+    evidence_blocks: list[str] = []
+    for raw_ev in args.evidence_file or []:
+        ev_path = Path(raw_ev).expanduser()
+        if not ev_path.is_absolute():
+            ev_path = repo_root / ev_path
+        if not ev_path.is_file():
+            print(f"Council error: evidence file not found: {raw_ev}", file=sys.stderr)
+            return 2
+        evidence_blocks.append(f"### Source: `{raw_ev}`\n{ev_path.read_text(encoding='utf-8').strip()}")
+    evidence_text = "\n\n".join(evidence_blocks)
+
+    council_cfg = cfg.get("council") or {}
+    mode = args.council_mode or str(council_cfg.get("default_mode") or "research")
+    rounds = args.rounds if args.rounds is not None else 1
+    capped_rounds = max(1, min(rounds, orch_council.MAX_COUNCIL_ROUNDS))
+    anonymize = not args.no_anonymize if args.no_anonymize else bool(council_cfg.get("anonymize_peers", True))
+
+    if args.dry_run:
+        preview = {
+            "dry_run": True,
+            "topic": args.topic,
+            "mode": mode,
+            "rounds": capped_rounds,
+            "anonymize_peers": anonymize,
+            "evidence_files": args.evidence_file or [],
+            "critics": critics,
+            "providers_status": {
+                p["provider"]: {"installed": p["installed"], "enabled": p["enabled"]}
+                for p in orch_providers.detect_providers(cfg)
+            },
+        }
+        print(json.dumps(preview, indent=2, ensure_ascii=False))
+        return 0
+
+    save_to = Path(args.save_to).expanduser() if args.save_to else None
+    session = orch_council.run_council(
+        repo_root=repo_root,
+        topic=args.topic,
+        pitch=pitch_text,
+        cfg=cfg,
+        mode=mode,
+        critics=critics,
+        evidence=evidence_text,
+        rounds=capped_rounds,
+        timeout=args.timeout,
+        anonymize_peers=anonymize,
+        save_to=save_to,
+    )
+    if args.format == "json":
+        print(json.dumps(session, indent=2, ensure_ascii=False))
+    else:
+        print(Path(session["decision_card_path"]).read_text(encoding="utf-8"))
+    return 0 if session.get("ok") else 1
 
 
 def cmd_quota(args: argparse.Namespace) -> int:
@@ -1687,20 +1808,72 @@ def _add_exec_common_args(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codex-orch",
-        description="Global orchestrator CLI (v1.2.0) for driving local Codex CLI across any repository.",
+        description="Global orchestrator CLI (v1.3.0) for dual/multi-AI engineering & research workflows.",
     )
     sub = parser.add_subparsers(dest="mode", required=True)
 
     p_init = sub.add_parser(
-        "init", help="Bootstrap dual-AI governance docs, GEMINI.md, codex-orch.toml & .gitignore"
+        "init", help="Bootstrap project profile (engineering|research|hybrid), GEMINI.md & codex-orch.toml"
     )
     p_init.add_argument("--repo", help="Target repository root (defaults to current Git root)")
+    p_init.add_argument(
+        "--profile",
+        default="engineering",
+        choices=orch_config.VALID_PROFILES,
+        help="Project workflow profile: engineering (default), research (lightweight), or hybrid",
+    )
     p_init.add_argument("--force", action="store_true", help="Overwrite existing governance docs")
     p_init.add_argument(
         "--no-default-rule",
         action="store_true",
-        help="Skip creating/updating project GEMINI.md always-on dual-AI rule",
+        help="Skip creating/updating project GEMINI.md always-on routing rule",
     )
+
+    p_prov = sub.add_parser(
+        "providers", help="Show active project profile, role bindings, and available CLI providers"
+    )
+    p_prov.add_argument("--repo", help="Target repository root")
+    p_prov.add_argument("--format", default="markdown", choices=["markdown", "json"])
+
+    p_cn = sub.add_parser(
+        "council",
+        help="Run blind-first, anti-sycophancy multi-model critique (research vetting / architecture debate)",
+    )
+    p_cn.add_argument("--topic", required=True, help="Short topic slug/title (e.g. sparse-routing-idea)")
+    p_cn.add_argument("--pitch", help="Inline idea pitch / proposal text")
+    p_cn.add_argument("--pitch-file", help="Path to idea pitch Markdown file")
+    p_cn.add_argument(
+        "--evidence-file",
+        action="append",
+        default=[],
+        help="Grounding literature/context file(s) to anchor critique (repeatable)",
+    )
+    p_cn.add_argument(
+        "--mode",
+        dest="council_mode",
+        choices=orch_council.VALID_COUNCIL_MODES,
+        help="Evaluation rubric: research (default) or architecture",
+    )
+    p_cn.add_argument(
+        "--critics",
+        help="Comma-separated critics `<provider>[:<role>[:<model>[:<effort>]]]` (e.g. codex:reviewer2 or claude:reviewer2,codex:theory_critic)",
+    )
+    p_cn.add_argument(
+        "--rounds",
+        type=int,
+        default=1,
+        help="Debate rounds (1=blind critique only, 2=add anonymized cross-exam; hard-capped at 2)",
+    )
+    p_cn.add_argument(
+        "--no-anonymize",
+        action="store_true",
+        help="Show provider/role labels during Round 2 cross-examination (default: anonymized Peer A/B)",
+    )
+    p_cn.add_argument("--timeout", type=int, help="Per-critic call timeout in seconds (default: 300)")
+    p_cn.add_argument("--save-to", help="Optional path to also write the Markdown Decision Card")
+    p_cn.add_argument("--repo", help="Target repository root")
+    p_cn.add_argument("--dry-run", action="store_true", help="Preview council panel without calling models")
+    p_cn.add_argument("--format", default="markdown", choices=["markdown", "json"])
 
     p_wt = sub.add_parser("worktree", help="Manage isolated per-ticket git worktrees")
     p_wt.add_argument("--repo", help="Target repository root")
@@ -1828,6 +2001,8 @@ def main() -> int:
     args = parser.parse_args()
     handlers = {
         "init": cmd_init,
+        "providers": cmd_providers,
+        "council": cmd_council,
         "worktree": cmd_worktree,
         "run": run_codex,
         "resume": run_codex,

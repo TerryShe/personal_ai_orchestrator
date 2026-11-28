@@ -9,9 +9,10 @@ description: >-
   quota and task cost/duration reports.
 ---
 
-# Dual-AI Codex Orchestrator (`v1.2.0`)
+# Dual-AI Codex Orchestrator (`v1.3.0`)
 
-Use this workflow to manage software development in **any** repository with strict role separation, isolated Git worktrees, declarative 0-token gates, screenshot-in-the-loop UI fixes, parallel Task DAG execution, deterministic complexity routing, and auditable review loops.
+Use this workflow to manage **Build Mode** software engineering in **any** repository with strict role separation, isolated Git worktrees, declarative 0-token gates, screenshot-in-the-loop UI fixes, parallel Task DAG execution, deterministic complexity routing, and auditable review loops.
+> For pre-coding **research idea vetting** or **multi-model architecture debates** (`Council` mode), use the sibling **`research-council`** skill (`codex-orch council`) so engineering and research workflows stay cleanly separated.
 
 ## Role Boundaries
 
@@ -25,14 +26,15 @@ Use this workflow to manage software development in **any** repository with stri
 
 ```bash
 which codex codex-orch
+codex-orch providers
 codex-orch quota
 ```
 
 ## Step 1: Bootstrap Repository & Project Config (First Time Only)
 
-The **first time** the user asks for dual-AI collaboration in a repository, run:
+The **first time** the user asks for dual-AI collaboration in a repository, run (picking `--profile engineering` [default], `research`, or `hybrid`):
 ```bash
-codex-orch init
+codex-orch init --profile engineering   # or --profile research / --profile hybrid
 ```
 This idempotently:
 - Adds `.agent_runs/`, `.worktrees/`, and `codex-orch.local.toml` to `.gitignore`.

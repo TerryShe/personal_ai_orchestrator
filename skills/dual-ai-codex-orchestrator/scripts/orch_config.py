@@ -10,7 +10,13 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+VALID_PROFILES = ("engineering", "research", "hybrid")
+
 DEFAULT_CONFIG: dict[str, Any] = {
+    "project": {
+        "profile": "engineering",
+        "auto_route": True,
+    },
     "defaults": {
         "sandbox": "workspace-write",
         "timeout": 900,
@@ -32,6 +38,37 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "simple": {"model": "gpt-6.2-sol", "effort": "xhigh"},
         "medium": {"model": "gpt-6.2-astra", "effort": "high"},
         "hard": {"model": "gpt-6.2-astra", "effort": "xhigh"},
+    },
+    "providers": {
+        "codex": {
+            "bin": "codex",
+            "enabled": True,
+            "default_model": "gpt-6.2-astra",
+            "default_effort": "high",
+        },
+        "claude": {
+            "bin": "claude",
+            "enabled": False,
+            "default_model": "opus",
+            "default_effort": "high",
+        },
+        "gemini": {
+            "bin": "gemini",
+            "enabled": False,
+            "default_model": "",
+            "default_effort": "",
+        },
+    },
+    "roles": {
+        "coder": "codex",
+        "research_critic": "codex",
+        "council_critics": ["codex:reviewer2"],
+    },
+    "council": {
+        "default_mode": "research",
+        "max_rounds": 2,
+        "anonymize_peers": True,
+        "timeout": 300,
     },
 }
 
@@ -65,6 +102,11 @@ def load_project_config(repo_root: Path) -> dict[str, Any]:
     if local:
         cfg = deep_merge(cfg, local)
     return cfg
+
+
+def get_project_profile(cfg: dict[str, Any]) -> str:
+    prof = str((cfg.get("project") or {}).get("profile") or "engineering").strip().lower()
+    return prof if prof in VALID_PROFILES else "engineering"
 
 
 def get_tier_presets(cfg: dict[str, Any]) -> dict[str, tuple[str, str]]:

@@ -1,6 +1,11 @@
 # Project configuration for `codex-orch` (commit to Git for multi-machine sharing).
-# Machine-specific overrides (custom JDK/SDK paths, timeouts, quota thresholds) belong in
-# `codex-orch.local.toml`, which is git-ignored automatically.
+# Machine-specific overrides (custom JDK/SDK paths, local Claude enablement, timeouts)
+# belong in `codex-orch.local.toml`, which is git-ignored automatically.
+
+[project]
+# Workflow profile: "engineering" | "research" | "hybrid"
+profile = "engineering"
+auto_route = true
 
 [defaults]
 sandbox = "workspace-write"
@@ -39,3 +44,28 @@ effort = "high"
 [tiers.hard]
 model = "gpt-6.2-astra"
 effort = "xhigh"
+
+[providers.codex]
+bin = "codex"
+enabled = true
+default_model = "gpt-6.2-astra"
+default_effort = "high"
+
+[providers.claude]
+# Pre-wired adapter (`claude -p --output-format json`); set enabled = true when ready.
+bin = "claude"
+enabled = false
+default_model = "opus"
+default_effort = "high"
+
+[roles]
+coder = "codex"
+research_critic = "codex"
+# Swap or expand anytime, e.g. ["claude:reviewer2", "codex:theory_critic"]
+council_critics = ["codex:reviewer2"]
+
+[council]
+default_mode = "research"
+max_rounds = 2
+anonymize_peers = true
+timeout = 300

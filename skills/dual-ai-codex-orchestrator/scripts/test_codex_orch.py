@@ -14,7 +14,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codex_orch
 import orch_config
+import orch_council
 import orch_dag
+import orch_providers
 import orch_worktree
 
 
@@ -329,6 +331,155 @@ class CodexOrchTests(unittest.TestCase):
             self.assertEqual([r["ticket"] for r in rep["tickets"]], ["T1"])
             self.assertEqual(rep["tickets"][0]["escalations"], 1)
             self.assertIn("### By Model / Effort Profile", codex_orch.format_report_markdown(rep))
+
+    def test_init_profiles_research_vs_hybrid_keep_research_lightweight(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            res_root = Path(tmp) / "research_proj"
+            res_root.mkdir()
+            r = codex_orch.init_repo(res_root, profile="research")
+            self.assertEqual(r["profile"], "research")
+            self.assertIn("docs/research/IDEA_TEMPLATE.md", r["created"])
+            # Lightweight research profile must NOT create heavy software-engineering boilerplate
+            self.assertNotIn("docs/BACKLOG.md", r["created"])
+            self.assertNotIn("docs/tasks/TEMPLATE.md", r["created"])
+            cfg = orch_config.load_project_config(res_root)
+            self.assertEqual(orch_config.get_project_profile(cfg), "research")
+            self.assertIn("Project Profile: `research`", (res_root / "GEMINI.md").read_text(encoding="utf-8"))
+
+            hyb_root = Path(tmp) / "hybrid_proj"
+            hyb_root.mkdir()
+            h = codex_orch.init_repo(hyb_root, profile="hybrid")
+            self.assertEqual(h["profile"], "hybrid")
+            self.assertIn("docs/research/IDEA_TEMPLATE.md", h["created"])
+            self.assertIn("docs/BACKLOG.md", h["created"])
+            self.assertIn("Project Profile: `hybrid`", (hyb_root / "GEMINI.md").read_text(encoding="utf-8"))
+
+    def test_provider_adapter_commands_and_claude_reserved_protocol(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            cfg = orch_config.DEFAULT_CONFIG
+
+            codex_cmd = orch_providers.build_readonly_cmd(
+                "codex", cwd, cfg, model="gpt-6.2-astra", effort="high", last_msg_path=cwd / "out.md"
+            )
+            self.assertIn("--sandbox", codex_cmd)
+            self.assertIn("read-only", codex_cmd)
+            self.assertIn("gpt-6.2-astra", codex_cmd)
+
+            claude_cmd = orch_providers.build_readonly_cmd(
+                "claude",
+                cwd,
+                cfg,
+                model="opus",
+                effort="ultra",  # must normalize ultra -> max for Claude Code CLI
+                system_prompt="Be harsh.",
+            )
+            self.assertEqual(claude_cmd[:4], ["claude", "-p", "--output-format", "json"])
+            self.assertIn("--restricted", claude_cmd)
+            self.assertIn("plan", claude_cmd)
+            self.assertIn("--effort", claude_cmd)
+            self.assertEqual(claude_cmd[claude_cmd.index("--effort") + 1], "max")
+            self.assertIn("--system-prompt", claude_cmd)
+
+            parsed_claude = orch_providers.parse_provider_output(
+                "claude",
+                json.dumps(
+                    {
+                        "result": "Verdict: PIVOT — missing baseline.",
+                        "session_id": "claude-sess-42",
+                        "is_error": False,
+                        "usage": {
+                            "input_tokens": 1200,
+                            "cache_read_input_tokens": 800,
+                            "output_tokens": 250,
+                        },
+                    }
+                ),
+            )
+            self.assertEqual(parsed_claude["session_id"], "claude-sess-42")
+            self.assertIn("PIVOT", parsed_claude["text"])
+            self.assertEqual(parsed_claude["usage"]["cached_input_tokens"], 800)
+            self.assertEqual(parsed_claude["errors"], [])
+
+    def test_council_blind_round1_anonymized_round2_cap_and_report_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cfg = orch_config.load_project_config(root)
+            critics = orch_council.resolve_critics("codex:theory_critic,claude:reviewer2", cfg)
+
+            seen_r2_prompts: list[str] = []
+            concurrent_peak = 0
+            active = 0
+            lock = threading.Lock()
+
+            def fake_invoker(**kwargs: object) -> dict:
+                nonlocal active, concurrent_peak
+                tag = str(kwargs["tag"])
+                prompt_text = str(kwargs["prompt_text"])
+                prov = str(kwargs["provider"])
+                if tag.startswith("r1_"):
+                    with lock:
+                        active += 1
+                        concurrent_peak = max(concurrent_peak, active)
+                    time.sleep(0.06)
+                    with lock:
+                        active -= 1
+                    return {
+                        "ok": True,
+                        "provider": prov,
+                        "exit_code": 0,
+                        "duration_seconds": 0.06,
+                        "timed_out": False,
+                        "model": "mock-model",
+                        "effort": "high",
+                        "session_id": f"sess-{tag}",
+                        "usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 50},
+                        "errors": [],
+                        "text": f"Blind critique from {tag}: Assumption 2 fails on OOD shift. Verdict: PIVOT.",
+                    }
+                seen_r2_prompts.append(prompt_text)
+                return {
+                    "ok": True,
+                    "provider": prov,
+                    "exit_code": 0,
+                    "duration_seconds": 0.04,
+                    "timed_out": False,
+                    "model": "mock-model",
+                    "effort": "high",
+                    "session_id": f"sess-{tag}",
+                    "usage": {"input_tokens": 120, "cached_input_tokens": 0, "output_tokens": 60},
+                    "errors": [],
+                    "text": f"Rebuttal from {tag}: Holding firm on PIVOT.",
+                }
+
+            save_path = root / "docs" / "research" / "test-vet.md"
+            session = orch_council.run_council(
+                repo_root=root,
+                topic="ood-routing",
+                pitch="We propose dynamic routing for OOD tasks.",
+                evidence="Baseline paper X (2025) achieves 84%.",
+                cfg=cfg,
+                mode="research",
+                critics=critics,
+                rounds=5,  # must be hard-capped at 2
+                anonymize_peers=True,
+                save_to=save_path,
+                invoker=fake_invoker,
+            )
+            self.assertTrue(session["ok"])
+            self.assertEqual(session["rounds_executed"], 2)
+            self.assertGreaterEqual(concurrent_peak, 2)
+            self.assertTrue(save_path.is_file())
+            self.assertTrue(Path(session["decision_card_path"]).is_file())
+            # Verify Round 2 anonymized peer headers (no raw provider names leaked in Peer headings)
+            self.assertEqual(len(seen_r2_prompts), 2)
+            for p_text in seen_r2_prompts:
+                self.assertIn("### Peer ", p_text)
+                self.assertNotIn("(claude/", p_text)
+                self.assertNotIn("(codex/", p_text)
+            # Verify `collect_report` ignores `_council`
+            rep = codex_orch.collect_report(runs_dir=root / ".agent_runs")
+            self.assertEqual(rep["tickets"], [])
 
 
 if __name__ == "__main__":
