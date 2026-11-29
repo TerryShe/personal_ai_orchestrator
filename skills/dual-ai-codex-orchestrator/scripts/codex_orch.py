@@ -1623,6 +1623,51 @@ def cmd_providers(args: argparse.Namespace) -> int:
 def cmd_council(args: argparse.Namespace) -> int:
     repo_root = resolve_repo_root(args.repo)
     cfg = orch_config.load_project_config(repo_root)
+    save_to = Path(args.save_to).expanduser() if args.save_to else None
+
+    if args.continue_session:
+        if args.dry_run:
+            try:
+                sdir = orch_council.resolve_council_session_dir(repo_root, args.continue_session)
+            except FileNotFoundError as exc:
+                print(f"Council error: {exc}", file=sys.stderr)
+                return 2
+            print(
+                json.dumps(
+                    {
+                        "dry_run": True,
+                        "action": "continue_round_2",
+                        "session_dir": str(sdir),
+                        "steer": (args.steer or "").strip() or None,
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+        try:
+            session = orch_council.continue_council(
+                repo_root=repo_root,
+                session_ref=args.continue_session,
+                cfg=cfg,
+                steer=str(args.steer or ""),
+                timeout=args.timeout,
+                anonymize_peers=False if args.no_anonymize else None,
+                save_to=save_to,
+            )
+        except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+            print(f"Council error: {exc}", file=sys.stderr)
+            return 2
+        if args.format == "json":
+            print(json.dumps(session, indent=2, ensure_ascii=False))
+        else:
+            print(Path(session["minutes_path"]).read_text(encoding="utf-8"))
+        return 0 if session.get("ok") else 1
+
+    if not args.topic:
+        print("Council error: --topic is required unless --continue-session is provided.", file=sys.stderr)
+        return 2
+
     try:
         pitch_text = read_prompt(args.pitch, args.pitch_file, base_dir=repo_root)
         critics = orch_council.resolve_critics(args.critics, cfg)
@@ -1647,6 +1692,7 @@ def cmd_council(args: argparse.Namespace) -> int:
     capped_rounds = max(1, min(rounds, orch_council.MAX_COUNCIL_ROUNDS))
     anonymize = not args.no_anonymize if args.no_anonymize else bool(council_cfg.get("anonymize_peers", True))
     north_star = str(args.north_star or "").strip()
+    early_stop = not args.no_early_stop
 
     if args.dry_run:
         preview = {
@@ -1655,6 +1701,8 @@ def cmd_council(args: argparse.Namespace) -> int:
             "mode": mode,
             "north_star": north_star or None,
             "rounds": capped_rounds,
+            "pause_after_r1": bool(args.pause_after_r1),
+            "early_stop": early_stop,
             "anonymize_peers": anonymize,
             "evidence_files": args.evidence_file or [],
             "critics": critics,
@@ -1666,7 +1714,6 @@ def cmd_council(args: argparse.Namespace) -> int:
         print(json.dumps(preview, indent=2, ensure_ascii=False))
         return 0
 
-    save_to = Path(args.save_to).expanduser() if args.save_to else None
     session = orch_council.run_council(
         repo_root=repo_root,
         topic=args.topic,
@@ -1677,6 +1724,8 @@ def cmd_council(args: argparse.Namespace) -> int:
         evidence=evidence_text,
         north_star=north_star,
         rounds=capped_rounds,
+        pause_after_r1=bool(args.pause_after_r1),
+        early_stop=early_stop,
         timeout=args.timeout,
         anonymize_peers=anonymize,
         save_to=save_to,
@@ -1811,7 +1860,7 @@ def _add_exec_common_args(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codex-orch",
-        description="Global orchestrator CLI (v1.4.0) for adaptive multi-AI engineering, research & decision workflows.",
+        description="Global orchestrator CLI (v1.5.0) for adaptive multi-AI engineering, research & decision workflows.",
     )
     sub = parser.add_subparsers(dest="mode", required=True)
 
@@ -1842,12 +1891,20 @@ def build_parser() -> argparse.ArgumentParser:
         "council",
         help="Run blind-first multi-model Council (research/architecture/decision/debug) and emit human-readable minutes",
     )
-    p_cn.add_argument("--topic", required=True, help="Short topic slug/title (e.g. auth-design-tradeoff)")
+    p_cn.add_argument("--topic", help="Short topic slug/title (required for a new council session)")
     p_cn.add_argument("--pitch", help="Inline proposal / problem statement text")
     p_cn.add_argument("--pitch-file", help="Path to proposal / pitch Markdown file")
     p_cn.add_argument(
         "--north-star",
         help="Explicit core objective & non-negotiables anchored in every round to prevent topic drift",
+    )
+    p_cn.add_argument(
+        "--continue-session",
+        help="Resume a previous council session (`latest`, session_id, or path) into Round 2",
+    )
+    p_cn.add_argument(
+        "--steer",
+        help="Human Moderator course-correction injected into Round 2 when using --continue-session",
     )
     p_cn.add_argument(
         "--evidence-file",
@@ -1863,13 +1920,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cn.add_argument(
         "--critics",
-        help="Comma-separated critics `<provider>[:<role>[:<model>[:<effort>]]]` (e.g. codex:reviewer2 or claude:reviewer2,codex:theory_critic)",
+        help="Comma-separated critics `<provider>[:<role>[:<model>[:<effort>]]]` (e.g. codex:reviewer2,codex:premortem or claude:reviewer2,codex:theory_critic)",
     )
     p_cn.add_argument(
         "--rounds",
         type=int,
         default=1,
-        help="Debate rounds (1=blind critique only, 2=add anonymized cross-exam; hard-capped at 2)",
+        help="Debate rounds (1=blind critique only, 2=add anonymized shuffled cross-exam; hard-capped at 2)",
+    )
+    p_cn.add_argument(
+        "--pause-after-r1",
+        action="store_true",
+        help="Pause after Round 1 so the human can review minutes and inject --steer before Round 2",
+    )
+    p_cn.add_argument(
+        "--no-early-stop",
+        action="store_true",
+        help="Run Round 2 even if all Round 1 critics converged unanimously on the same verdict",
     )
     p_cn.add_argument(
         "--no-anonymize",

@@ -115,12 +115,12 @@ Council **不限于科研**，覆盖 4 类“做错返工成本高”的高频�
 > **你只需要说**：“我想把本地存储从 JSON 换成 SQLite，但不确定复杂度值不值，帮我开个 Council 评估一下。”（或提出科研 Idea / 甩出疑难 Bug 日志）
 
 **你会拿到一份专门给人类阅读的《Council 会议纪要》（`council_minutes.md`）**：
-1. **核心目标锚点与防跑偏检查（North Star & Drift Check）**：把你的原始目标写死在顶部，明确标注讨论有没有偏题、哪些越界发散已被剔除隔离。
-2. **30 秒决策摘要**：各方审稿结论速览表 + 主席一句话建议（`GO` / `PIVOT` / `KILL` / `NEED_INFO`）。
+1. **核心目标锚点、Steelman 核对与防跑偏检查（Drift Check）**：把你的原始目标（`--north-star`）写死在顶部；强制每个审稿人先用 2–3 句 **Steelman（最强善意复述）**证明“没理解错、没打稻草人”再开批，并支持 `premortem`（事前验尸）视角与 **Round 1 结束暂停 + 人类中途插话纠偏**（`--pause-after-r1` / `--continue-session latest --steer`）。
+2. **30 秒决策摘要 + 5 秒 Mermaid 辩论全景图**：各方结论速览表 + 主席一句话建议 + 一眼看全局的争论关系图；如果 Round 1 各方结论已强一致，还会**自动早停**跳过 Round 2，省额度又防强行吹毛求疵。
 3. **核心关注点与争论焦点矩阵**：一张表摊开“大家在吵什么、各自论据是什么、哪里已达成共识、哪里仍有尖锐分歧”。
-4. **立场演变与防奉承审计**（2 轮辩论时）：记录谁坚持了立场、谁因具体证据改口，若出现无依据迎合直接标红预警。
-5. **最小验证动作 & 待你拍板的问题**：给出成本最低的决胜检验方案 + 1–3 个只需你定方向的问题。
-6. **完整原始发言存档**：所有模型的 Round 1 / Round 2 原话收在折叠区（`<details>`），既不糊脸、又能随时逐字溯源。
+4. **未被反驳的少数派保留意见（Minority Report）**：严禁按票数淹没少数派有效警告，防止“共识坍塌”。
+5. **立场演变与防奉承审计**（2 轮乱序匿名辩论时）：记录谁坚持了立场、谁因具体证据改口，无依据迎合直接标红预警。
+6. **最小验证动作、人类拍板与推翻条件（ADR 留档）**：给出最低成本的决胜检验方案，并记录 **Revisit Triggers（什么新数据/条件出现时应推翻今天这个决定）**；所有模型的原始逐字稿折叠在 `<details>` 区里，既不糊脸又能随时溯源。
 
 ---
 
@@ -197,9 +197,14 @@ codex-orch council --topic storage-tradeoff \
   --mode architecture \
   --north-star "单机零运维持久化，读延迟 < 10ms，无需外部数据库服务" \
   --pitch-file pitch.md --evidence-file evidence.md \
-  --rounds 1 --save-to docs/council/storage-tradeoff-minutes.md
+  --critics codex:architect,codex:premortem \
+  --pause-after-r1 --save-to docs/council/storage-tradeoff-minutes.md
 
-# 异构双盲交叉质询（硬上限 2 轮，隐去模型名）
+# 看完 Round 1 纪要后中途插话纠偏，再进入 Round 2 乱序匿名交叉质询
+codex-orch council --continue-session latest \
+  --steer "不要讨论多机分片，聚焦崩溃恢复和单机读延迟"
+
+# 异构双盲交叉质询（硬上限 2 轮，强一致自动早停，可用 --no-early-stop 强制跑第 2 轮）
 codex-orch council --topic sparse-routing \
   --mode research \
   --north-star "不重训模型的前提下降低 >=40% KV 显存且 PPL 损失 <0.1" \

@@ -6,17 +6,24 @@ Supports 4 orthogonal high-stakes evaluation modes:
   - `decision`     : product roadmap, priority trade-offs, general high-stakes choices
   - `debug`        : stubborn root-cause diagnosis & failure-mode triage
 
-Protocol:
+Protocol guardrails:
   - North-Star scope anchor injected in every round to prevent topic drift.
+  - Mandatory Steelman-first (2-3 sentences) so humans immediately spot strawman critiques.
   - Round 1: Concurrent blind independent critiques (zero anchoring bias).
-  - Round 2 (optional, hard-capped at 2 rounds): Anonymized cross-examination on disagreements.
-  - Output : Human-readable `council_minutes.md` with Drift Check, Contention Matrix,
-             Position-Shift / Sycophancy Audit, Human Steering Box, and folded verbatim logs.
+  - Optional pause after Round 1 (`pause_after_r1=True`) + Human Moderator steering
+    (`continue_council(..., steer=...)`, inspired by Co-STORM) before Round 2.
+  - Auto Early Stopping when Round 1 reaches a clear unanimous verdict (saves tokens & prevents
+    forced nitpicking), overridable via `early_stop=False`.
+  - Round 2 (hard-capped at 2 rounds): Anonymized & position-shuffled cross-examination.
+  - Output: Human-readable `council_minutes.md` with Drift Check, Mermaid Contention Map,
+            Contention Matrix, Unrefuted Minority Report, Sycophancy Audit, Revisit Triggers
+            (ADR-ready), and folded verbatim transcripts.
 """
 
 from __future__ import annotations
 
 import json
+import random
 import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -41,6 +48,11 @@ PERSONA_INSTRUCTIONS: dict[str, str] = {
         "Your job is NOT to encourage the author; your job is to stress-test the idea and find "
         "fatal flaws, prior art collisions, hidden assumptions, and unfair baselines before any "
         "weeks of compute or coding are wasted. Never flatter or agree politely without proof."
+    ),
+    "premortem": (
+        "You are a Premortem Risk Analyst. Assume this proposal or direction has FAILED "
+        "catastrophically 6 months from now. Work backward to identify the top 3 concrete, "
+        "mechanical causes of failure before evaluating current safeguards."
     ),
     "theory_critic": (
         "You are a formal theory and methodology skeptic. Focus on mathematical soundness, "
@@ -82,7 +94,8 @@ MODE_RUBRICS: dict[str, str] = {
         "5. **Verdict**: End with a line `Verdict: GO` | `Verdict: PIVOT` | `Verdict: KILL` | `Verdict: NEED_INFO` and explicit criteria."
     ),
     "architecture": (
-        "Evaluate the proposal strictly on these 5 axes:\n"
+        "Evaluate the proposal strictly on these 5 axes (anchor claims to concrete files, interfaces, "
+        "or metrics from Evidence; mark unsupported claims as [UNVERIFIED CLAIM]):\n"
         "1. **Problem-Solution Fit**: Does this solve the actual bottleneck or add accidental complexity?\n"
         "2. **Failure Modes & Edge Cases**: Top 3 ways this breaks in production or under concurrency.\n"
         "3. **Simpler Alternative**: Strongest simpler design and concrete trade-offs.\n"
@@ -98,7 +111,8 @@ MODE_RUBRICS: dict[str, str] = {
         "5. **Verdict**: End with a line `Verdict: GO` | `Verdict: PIVOT` | `Verdict: KILL` | `Verdict: NEED_INFO`."
     ),
     "debug": (
-        "Perform blind root-cause triage strictly on these 5 axes:\n"
+        "Perform blind root-cause triage strictly on these 5 axes (cite concrete logs, stack frames, "
+        "or code paths from Evidence; mark guesses as [UNVERIFIED HYPOTHESIS]):\n"
         "1. **Competing Root-Cause Hypotheses (Top 3)**: Rank distinct hypotheses (avoid anchoring on the first plausible guess).\n"
         "2. **Evidence Fit & Contradictions**: Which observed symptoms support or contradict each hypothesis?\n"
         "3. **Blind Spots / Missing Telemetry**: What crucial log, state, or invariant has not been checked yet?\n"
@@ -108,10 +122,14 @@ MODE_RUBRICS: dict[str, str] = {
 }
 
 ANTI_SYCOPHANCY_RULES = (
-    "STRICT ANTI-SYCOPHANCY & SCOPE-GUARD PROTOCOL:\n"
-    "- Do NOT open with praise (no 'great idea', 'interesting direction', 'you are right').\n"
-    "- Stay anchored to the North Star goal. If you challenge the goal itself, tag that point `[SCOPE CHALLENGE]` instead of silently changing the subject.\n"
-    "- Do NOT invent citations or unverified facts; mark unknowns as `[NEEDS CHECK]`.\n"
+    "STRICT ANTI-SYCOPHANCY, STEELMAN & SCOPE-GUARD PROTOCOL:\n"
+    "- STEELMAN FIRST: Open with a 2-3 sentence `## Steelman` section stating the strongest, most "
+    "charitable version of the proposal and the exact conditions under which it would succeed — "
+    "so the human can verify you understood it and are NOT attacking a strawman — BEFORE critiquing.\n"
+    "- NO EMPTY PRAISE: Do NOT flatter ('great idea', 'interesting direction', 'you are right').\n"
+    "- SCOPE GUARD: Stay anchored to the North Star goal. If you challenge the goal itself, tag "
+    "that point `[SCOPE CHALLENGE]` instead of silently changing the subject.\n"
+    "- FACT ANCHORING: Do NOT invent citations or unverified facts; mark unknowns as `[NEEDS CHECK]`.\n"
     "- Keep your critique crisp, dense, and structured in Markdown (<= 700 words)."
 )
 
@@ -154,6 +172,27 @@ def extract_verdict(text: str) -> str:
         if matches:
             return str(matches[-1]).upper()
     return "-"
+
+
+def should_early_stop(
+    round1_results: dict[str, dict[str, Any]], ok_critics: list[dict[str, Any]]
+) -> tuple[bool, str | None]:
+    """Skip Round 2 when all Round 1 critics converge unanimously on a concrete verdict."""
+    if len(ok_critics) < 2:
+        return False, None
+    verdicts = [
+        str((round1_results.get(c["id"]) or {}).get("verdict") or "-") for c in ok_critics
+    ]
+    if all(v in ("GO", "PIVOT", "KILL", "NEED_INFO") for v in verdicts) and len(set(verdicts)) == 1:
+        unanimous = verdicts[0]
+        return (
+            True,
+            (
+                f"Unanimous Round 1 verdict (`{unanimous}`) across all {len(ok_critics)} critics; "
+                "auto-stopped before Round 2 to save cost and avoid forced nitpicking."
+            ),
+        )
+    return False, None
 
 
 def parse_critic_spec(raw: str, idx: int = 0) -> dict[str, Any]:
@@ -250,6 +289,7 @@ def build_round2_prompt(
     own_round1_text: str,
     peer_round1_outputs: list[tuple[str, str]],
     north_star: str = "",
+    human_steering: str = "",
 ) -> tuple[str, str]:
     """Return `(system_prompt, user_prompt)` for capped Round 2 cross-examination."""
     sys_prompt = (
@@ -261,48 +301,92 @@ def build_round2_prompt(
     )
     peers_section = [f"### {label}\n{body.strip()}" for label, body in peer_round1_outputs]
     anchor_line = f"\n**North Star**: {north_star.strip()}\n" if north_star.strip() else ""
+    steer_section = (
+        f"\n## Human Moderator Steering (Mandatory Course-Correction After Round 1)\n"
+        f"{human_steering.strip()}\n"
+        if human_steering.strip()
+        else ""
+    )
 
     user_prompt = (
         f"# Council Round 2 (Cross-Examination — Disagreements Only)\n\n"
-        f"**Topic**: {topic} ({mode}){anchor_line}\n"
+        f"**Topic**: {topic} ({mode}){anchor_line}"
+        f"{steer_section}\n"
         f"## Original Pitch\n{pitch.strip()}\n\n"
         f"## Your Round 1 Position\n{own_round1_text.strip()}\n\n"
-        f"## Other Panelists' Round 1 Critiques\n"
+        f"## Other Panelists' Round 1 Critiques (Order Shuffled)\n"
         + "\n\n".join(peers_section)
         + "\n\n## Round 2 Task\n"
         "1. **Position Shift (`HELD_FIRM` | `UPDATED_ON_EVIDENCE`)**: State explicitly whether you shifted and cite the exact evidence if so.\n"
-        "2. **Rebuttals & Scope Drift Flags**: Specific peer claims you reject, plus flag if any peer drifted away from the North Star.\n"
-        "3. **Decisive Check / Discriminator**: The single concrete check that resolves the biggest remaining disagreement.\n"
-        "4. **Final Verdict**: End with `Verdict: GO` | `Verdict: PIVOT` | `Verdict: KILL` | `Verdict: NEED_INFO`.\n"
+        "2. **Rebuttals & Scope Drift Flags**: Specific peer claims you reject, plus flag if any peer drifted away from the North Star or Human Steering.\n"
+        "3. **Unrefuted Minority Objection (if any)**: State clearly if you hold a dissenting risk that peers failed to refute.\n"
+        "4. **Decisive Check / Discriminator**: The single concrete check that resolves the biggest remaining disagreement.\n"
+        "5. **Final Verdict**: End with `Verdict: GO` | `Verdict: PIVOT` | `Verdict: KILL` | `Verdict: NEED_INFO`.\n"
     )
     return sys_prompt, user_prompt
 
 
+def _mermaid_safe(text: str, limit: int = 44) -> str:
+    clean = re.sub(r'["`\[\]\r\n]+', " ", text).strip()
+    return (clean[: limit - 1] + "…") if len(clean) > limit else (clean or "Topic")
+
+
 def format_council_minutes_markdown(session: dict[str, Any]) -> str:
-    """Render human-readable Council Minutes with Drift Check, Contention Matrix & folded raw logs."""
+    """Render human-readable Council Minutes with Drift Check, Mermaid map, Minority Report & ADR."""
     critics = session["critics"]
     r1 = session["rounds"].get("round_1") or {}
     r2 = session["rounds"].get("round_2") or {}
     north_star = (session.get("north_star") or "").strip()
+    human_steering = (session.get("human_steering") or "").strip()
+    status = str(session.get("status") or "COMPLETED")
+
+    failed_r1 = [c["peer_label"] for c in critics if not (r1.get(c["id"]) or {}).get("ok")]
 
     lines = [
         f"# Council 会议纪要: {session['topic']}",
         "",
         (
-            f"- **模式**: `{session['mode']}` | **轮次**: `{session['rounds_executed']}` "
-            f"| **时间**: `{session['created_at']}` | **匿名交叉质询**: `{session['anonymize_peers']}` "
+            f"- **状态**: `{status}` | **模式**: `{session['mode']}` | **轮次**: `{session['rounds_executed']}` "
+            f"| **时间**: `{session['created_at']}` | **匿名+乱序交叉质询**: `{session['anonymize_peers']}` "
             f"| **证据锚定**: `{'yes' if session['has_evidence'] else 'no (注意核查未经证实的论点)'}`"
         ),
-        "",
-        "## 1. 核心目标锚点与防跑偏检查（North Star & Drift Check）",
-        f"- **原始核心目标（North Star）**: {north_star or '_未单独指定，默认以 Pitch 核心诉求为锚点_'}",
-        "- **方向偏离自检（Drift Check）**: `[ ] 未偏离核心目标`  `[ ] 存在部分跑偏讨论（已在下方标注隔离）`",
-        "- **跑偏/越界提示**: _由主席（Antigravity）汇总审稿中是否出现偷换问题、过度发散或偏离约束的讨论_",
-        "",
-        "## 2. 30 秒决策摘要（Executive Brief）",
-        "| 审稿席位 | 模型 / 角色 | R1 状态 | R1 结论 | R1 耗时 | R2 结论 |",
-        "| :--- | :--- | :---: | :---: | ---: | :---: |",
+        f"- **Session ID**: `{session['session_id']}`",
     ]
+
+    if failed_r1:
+        lines.append(
+            f"- **席位降级提示（Degraded Panel）**: `{', '.join(failed_r1)}` 未返回有效结果，已使用其余成功席位完成审议。"
+        )
+    if session.get("early_stopped"):
+        lines.append(
+            f"- **自动早停（Early Stopping）**: {session.get('early_stop_reason')}"
+        )
+    if status == "PAUSED_AFTER_R1":
+        lines.append(
+            f"- **等待人类中途纠偏**: 可查看下方 Round 1 盲审速览，随后执行 "
+            f"`codex-orch council --continue-session {session['session_id']} --steer \"你的纠偏指令\"` 进入 Round 2。"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 1. 核心目标锚点与防跑偏检查（North Star & Drift Check）",
+            f"- **原始核心目标（North Star）**: {north_star or '_未单独指定，默认以 Pitch 核心诉求为锚点_'}",
+        ]
+    )
+    if human_steering:
+        lines.append(f"- **人类中途纠偏指令（Round 1 -> Round 2 Steering）**: {human_steering}")
+    lines.extend(
+        [
+            "- **方向偏离自检（Drift Check）**: `[ ] 未偏离核心目标`  `[ ] 存在部分跑偏讨论（已在下方标注隔离）`",
+            "- **Steelman 理解核对**: _审稿人开篇 2–3 句复述是否准确理解了你的原意，还是在打稻草人？_",
+            "- **跑偏/越界提示**: _由主席（Antigravity）汇总审稿中是否出现偷换问题、过度发散或偏离约束的讨论_",
+            "",
+            "## 2. 30 秒决策摘要（Executive Brief）",
+            "| 审稿席位 | 模型 / 角色 | R1 状态 | R1 结论 | R1 耗时 | R2 结论 |",
+            "| :--- | :--- | :---: | :---: | ---: | :---: |",
+        ]
+    )
 
     for c in critics:
         cid = c["id"]
@@ -315,16 +399,41 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
         prof = f"{c['provider']}/{o1.get('model') or c.get('model') or 'default'} (`{c['role']}`)"
         lines.append(f"| `{c['peer_label']}` | {prof} | {st1} | `{v1}` | {dur1} | `{v2}` |")
 
+    # Compact Mermaid overview skeleton (Chair enriches labels during synthesis)
+    mermaid_lines = [
+        "```mermaid",
+        "flowchart LR",
+        f'    NS["North Star: {_mermaid_safe(north_star or session["topic"])}"]',
+    ]
+    for idx, c in enumerate(critics, start=1):
+        cid = c["id"]
+        o_last = r2.get(cid) or r1.get(cid) or {}
+        v_last = o_last.get("verdict") or extract_verdict(str(o_last.get("text") or ""))
+        mermaid_lines.append(
+            f'    P{idx}["{c["peer_label"]} ({c["role"]}): {v_last}"]'
+        )
+        mermaid_lines.append(f"    NS --> P{idx}")
+        mermaid_lines.append(f"    P{idx} --> D")
+    mermaid_lines.append('    D["Chair & Human Decision (GO / PIVOT / KILL)"]')
+    mermaid_lines.append("```")
+
     lines.extend(
         [
             "",
             "- **主席综合建议**: `[ ] GO`  `[ ] PIVOT`  `[ ] KILL`  `[ ] NEED_INFO`",
             "- **一句话结论**: _由主席（Antigravity）在阅读全部审稿原文后填写_",
             "",
+            "### 辩论全景图（5 秒看全局）",
+            *mermaid_lines,
+            "",
             "## 3. 核心关注点与争论焦点矩阵（Focus & Contention Matrix）",
             "| 核心议题 / 风险点 | 为何关键 | 各方立场与核心论据 | 共识 / 分歧状态 | 是否紧扣目标 |",
             "| :--- | :--- | :--- | :---: | :---: |",
             "| _（待主席提炼）_ | _（影响范围）_ | _（Peer A vs Peer B / Chair）_ | `共识` / `分歧` | `紧扣` / `跑偏` |",
+            "",
+            "## 4. 未被反驳的少数派保留意见（Unrefuted Minority Report）",
+            "> **防共识坍塌铁律**：严禁按票数淹没少数派有效异议；任何未被正面逻辑或证据击破的少数派警告必须在此单独高亮。",
+            "- _（若存在未被反驳的少数派核心风险，由主席在此逐条列出；若无则写“无”）_",
             "",
         ]
     )
@@ -332,22 +441,26 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
     if r2:
         lines.extend(
             [
-                "## 4. 立场演变与防奉承审计（Round 1 -> Round 2 Audit）",
-                "- **坚持立场的分歧点**: _哪些反对意见经受住了交叉质询？_",
-                "- **基于证据的修正**: _谁改变了看法，依据了哪条具体证据？_",
+                "## 5. 立场演变与防奉承审计（Round 1 -> Round 2 Audit）",
+                "- **坚持立场的分歧点（`HELD_FIRM`）**: _哪些反对意见经受住了交叉质询？_",
+                "- **基于证据的修正（`UPDATED_ON_EVIDENCE`）**: _谁改变了看法，依据了哪条具体证据？_",
                 "- **奉承/无依据妥协预警**: _若存在无新证据却突然改口赞同，在此明确标红_",
                 "",
             ]
         )
 
-    next_sec = 5 if r2 else 4
+    next_sec = 6 if r2 else 5
     lines.extend(
         [
-            f"## {next_sec}. 最小验证动作 & 待人类拍板（Next Check & Human Steering）",
+            f"## {next_sec}. 最小验证动作、人类拍板与推翻条件（ADR 留档区）",
             "- **最小决胜验证（MVP / Discriminating Probe）**: _用最低成本直接终结核心分歧的检验动作_",
             "- **需要你拍板的问题**:",
-            "  1. _核心方向是否仍符合你的真实意图？_",
-            "  2. _是否按最小验证动作进入 `Build` 模式，还是先调整范围/放弃？_",
+            "  1. _审稿人的 Steelman 复述是否准确？核心方向有没有被带偏？_",
+            "  2. _是否按最小验证动作进入 `Build` 模式，还是先调整范围 / 放弃？_",
+            "- **最终决策与推翻条件（Revisit Triggers — 便于日后复盘）**:",
+            "  - **最终拍板**: `[ ] GO`  `[ ] PIVOT`  `[ ] KILL`  `[ ] NEED_INFO`",
+            "  - **否决的替代方案及原因**: _记录放弃了哪条路、为什么_",
+            "  - **Revisit Triggers（触发重新评估的条件）**: _当什么新数据/指标/成本变化出现时，应推翻今天这个决定？_",
             "",
             f"## {next_sec + 1}. 完整原始发言存档（按需展开）",
             "",
@@ -390,6 +503,136 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
 format_decision_card_markdown = format_council_minutes_markdown
 
 
+def _run_round2(
+    *,
+    repo_root: Path,
+    session_dir: Path,
+    topic: str,
+    mode: str,
+    pitch: str,
+    north_star: str,
+    human_steering: str,
+    ok_r1: list[dict[str, Any]],
+    round1_results: dict[str, dict[str, Any]],
+    cfg: dict[str, Any],
+    eff_timeout: int,
+    eff_anon: bool,
+    call_provider: Callable[..., dict[str, Any]],
+    shuffle_seed: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Run Round 2 cross-examination with position-shuffled peer presentation."""
+    round2_results: dict[str, dict[str, Any]] = {}
+    rng = random.Random(shuffle_seed) if shuffle_seed is not None else random.SystemRandom()
+
+    def _exec_one(c: dict[str, Any], peers_payload: list[tuple[str, str]]) -> tuple[str, dict[str, Any]]:
+        sys_p, user_p = build_round2_prompt(
+            topic=topic,
+            mode=mode,
+            pitch=pitch,
+            own_critic=c,
+            own_round1_text=str(round1_results[c["id"]]["text"]),
+            peer_round1_outputs=peers_payload,
+            north_star=north_star,
+            human_steering=human_steering,
+        )
+        res = call_provider(
+            provider=c["provider"],
+            prompt_text=user_p,
+            cwd=repo_root,
+            cfg=cfg,
+            model=c.get("model"),
+            effort=c.get("effort"),
+            system_prompt=sys_p,
+            timeout=eff_timeout,
+            artifact_dir=session_dir,
+            tag=f"r2_{c['id']}",
+        )
+        res = dict(res)
+        res["verdict"] = extract_verdict(str(res.get("text") or ""))
+        if res.get("text"):
+            (session_dir / f"round2_{c['id']}.md").write_text(
+                str(res["text"]).strip() + "\n", encoding="utf-8"
+            )
+        return c["id"], res
+
+    # Pre-shuffle peers per critic deterministically on the main thread (mitigates position bias)
+    prepared: list[tuple[dict[str, Any], list[tuple[str, str]]]] = []
+    for c in ok_r1:
+        others = [other for other in ok_r1 if other["id"] != c["id"]]
+        rng.shuffle(others)
+        peers_payload = [
+            (
+                f"Peer #{i + 1}"
+                if eff_anon
+                else f"{other['peer_label']} ({other['provider']}/{other['role']})",
+                str(round1_results[other["id"]]["text"]),
+            )
+            for i, other in enumerate(others)
+        ]
+        prepared.append((c, peers_payload))
+
+    max_workers = max(1, min(len(ok_r1), 4))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [pool.submit(_exec_one, c, peers_payload) for c, peers_payload in prepared]
+        for fut in as_completed(futs):
+            cid, res = fut.result()
+            round2_results[cid] = res
+    return round2_results
+
+
+def _persist_session(
+    repo_root: Path,
+    session_dir: Path,
+    session: dict[str, Any],
+    save_to: Path | None = None,
+) -> dict[str, Any]:
+    minutes_md = format_council_minutes_markdown(session)
+    minutes_path = session_dir / "council_minutes.md"
+    minutes_path.write_text(minutes_md, encoding="utf-8")
+    session["minutes_path"] = str(minutes_path)
+    session["decision_card_path"] = str(minutes_path)
+
+    target_save = save_to
+    if target_save is None and session.get("saved_report_path"):
+        target_save = Path(str(session["saved_report_path"]))
+    if target_save is not None:
+        dest = target_save if target_save.is_absolute() else (repo_root / target_save)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(minutes_md, encoding="utf-8")
+        session["saved_report_path"] = str(dest)
+
+    (session_dir / "session.json").write_text(
+        json.dumps(session, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return session
+
+
+def resolve_council_session_dir(repo_root: Path, session_ref: str) -> Path:
+    """Resolve `latest`, a session_id under `.agent_runs/_council/`, or an explicit path."""
+    council_root = repo_root / ".agent_runs" / "_council"
+    ref = session_ref.strip()
+    if ref == "latest":
+        if not council_root.is_dir():
+            raise FileNotFoundError("No previous council sessions found under `.agent_runs/_council/`.")
+        dirs = sorted(
+            (p for p in council_root.iterdir() if p.is_dir() and (p / "session.json").is_file()),
+            key=lambda p: p.name,
+        )
+        if not dirs:
+            raise FileNotFoundError("No previous council sessions found under `.agent_runs/_council/`.")
+        return dirs[-1]
+
+    candidate = Path(ref).expanduser()
+    if candidate.is_file() and candidate.name == "session.json":
+        return candidate.parent
+    if candidate.is_dir() and (candidate / "session.json").is_file():
+        return candidate
+    by_id = council_root / ref
+    if by_id.is_dir() and (by_id / "session.json").is_file():
+        return by_id
+    raise FileNotFoundError(f"Council session not found: '{session_ref}'")
+
+
 def run_council(
     *,
     repo_root: Path,
@@ -401,6 +644,8 @@ def run_council(
     evidence: str = "",
     north_star: str = "",
     rounds: int = 1,
+    pause_after_r1: bool = False,
+    early_stop: bool = True,
     timeout: int | None = None,
     anonymize_peers: bool | None = None,
     save_to: Path | None = None,
@@ -469,69 +714,49 @@ def run_council(
             cid, res = fut.result()
             round1_results[cid] = res
 
-    # Round 2 (optional, only meaningful when >= 2 successful Round 1 critics)
-    round2_results: dict[str, dict[str, Any]] = {}
     ok_r1 = [c for c in critics if (round1_results.get(c["id"]) or {}).get("ok")]
+    round2_results: dict[str, dict[str, Any]] = {}
     rounds_executed = 1
+    early_stopped = False
+    early_stop_reason: str | None = None
+    status = "COMPLETED"
 
-    if capped_rounds >= 2 and len(ok_r1) >= 2:
-        rounds_executed = 2
-
-        def _run_r2(c: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-            peers = [
-                (
-                    other["peer_label"]
-                    if eff_anon
-                    else f"{other['peer_label']} ({other['provider']}/{other['role']})",
-                    str(round1_results[other["id"]]["text"]),
-                )
-                for other in ok_r1
-                if other["id"] != c["id"]
-            ]
-            sys_p, user_p = build_round2_prompt(
+    if pause_after_r1:
+        status = "PAUSED_AFTER_R1"
+    elif capped_rounds >= 2 and len(ok_r1) >= 2:
+        if early_stop:
+            early_stopped, early_stop_reason = should_early_stop(round1_results, ok_r1)
+        if not early_stopped:
+            rounds_executed = 2
+            round2_results = _run_round2(
+                repo_root=repo_root,
+                session_dir=session_dir,
                 topic=topic,
                 mode=mode,
                 pitch=pitch,
-                own_critic=c,
-                own_round1_text=str(round1_results[c["id"]]["text"]),
-                peer_round1_outputs=peers,
                 north_star=north_star,
-            )
-            res = call_provider(
-                provider=c["provider"],
-                prompt_text=user_p,
-                cwd=repo_root,
+                human_steering="",
+                ok_r1=ok_r1,
+                round1_results=round1_results,
                 cfg=cfg,
-                model=c.get("model"),
-                effort=c.get("effort"),
-                system_prompt=sys_p,
-                timeout=eff_timeout,
-                artifact_dir=session_dir,
-                tag=f"r2_{c['id']}",
+                eff_timeout=eff_timeout,
+                eff_anon=eff_anon,
+                call_provider=call_provider,
             )
-            res = dict(res)
-            res["verdict"] = extract_verdict(str(res.get("text") or ""))
-            if res.get("text"):
-                (session_dir / f"round2_{c['id']}.md").write_text(
-                    str(res["text"]).strip() + "\n", encoding="utf-8"
-                )
-            return c["id"], res
-
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = [pool.submit(_run_r2, c) for c in ok_r1]
-            for fut in as_completed(futs):
-                cid, res = fut.result()
-                round2_results[cid] = res
 
     session: dict[str, Any] = {
         "session_id": session_id,
         "session_dir": str(session_dir),
         "created_at": _utc_now_iso(),
+        "status": status,
         "topic": topic,
         "mode": mode,
         "north_star": north_star.strip(),
+        "human_steering": "",
         "rounds_requested": rounds,
         "rounds_executed": rounds_executed,
+        "early_stopped": early_stopped,
+        "early_stop_reason": early_stop_reason,
         "anonymize_peers": eff_anon,
         "has_evidence": bool(evidence.strip()),
         "critics": critics,
@@ -541,20 +766,71 @@ def run_council(
         },
         "ok": any(r.get("ok") for r in round1_results.values()),
     }
+    return _persist_session(repo_root, session_dir, session, save_to=save_to)
 
-    minutes_md = format_council_minutes_markdown(session)
-    minutes_path = session_dir / "council_minutes.md"
-    minutes_path.write_text(minutes_md, encoding="utf-8")
-    session["minutes_path"] = str(minutes_path)
-    session["decision_card_path"] = str(minutes_path)
 
-    if save_to is not None:
-        dest = save_to if save_to.is_absolute() else (repo_root / save_to)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(minutes_md, encoding="utf-8")
-        session["saved_report_path"] = str(dest)
+def continue_council(
+    *,
+    repo_root: Path,
+    session_ref: str,
+    cfg: dict[str, Any],
+    steer: str = "",
+    timeout: int | None = None,
+    anonymize_peers: bool | None = None,
+    save_to: Path | None = None,
+    invoker: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Resume a paused (or Round-1-only) Council session into Round 2 with optional Human Steering."""
+    session_dir = resolve_council_session_dir(repo_root, session_ref)
+    session = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
 
-    (session_dir / "session.json").write_text(
-        json.dumps(session, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    pitch_path = session_dir / "pitch.md"
+    if not pitch_path.is_file():
+        raise FileNotFoundError(f"Pitch file missing in council session: {session_dir}")
+    pitch = pitch_path.read_text(encoding="utf-8")
+
+    round1_results = (session.get("rounds") or {}).get("round_1") or {}
+    critics = session.get("critics") or []
+    ok_r1 = [c for c in critics if (round1_results.get(c["id"]) or {}).get("ok")]
+    if len(ok_r1) < 2:
+        raise ValueError(
+            "Round 2 cross-examination requires at least 2 successful Round 1 critics."
+        )
+
+    council_cfg = cfg.get("council") or {}
+    eff_timeout = int(timeout or council_cfg.get("timeout") or 300)
+    eff_anon = (
+        bool(anonymize_peers)
+        if anonymize_peers is not None
+        else bool(session.get("anonymize_peers", True))
     )
-    return session
+    call_provider = invoker or orch_providers.invoke_readonly_provider
+
+    if steer.strip():
+        (session_dir / "human_steering.md").write_text(steer.strip() + "\n", encoding="utf-8")
+
+    round2_results = _run_round2(
+        repo_root=repo_root,
+        session_dir=session_dir,
+        topic=str(session["topic"]),
+        mode=str(session["mode"]),
+        pitch=pitch,
+        north_star=str(session.get("north_star") or ""),
+        human_steering=steer.strip(),
+        ok_r1=ok_r1,
+        round1_results=round1_results,
+        cfg=cfg,
+        eff_timeout=eff_timeout,
+        eff_anon=eff_anon,
+        call_provider=call_provider,
+    )
+
+    session["human_steering"] = steer.strip()
+    session["status"] = "COMPLETED"
+    session["rounds_executed"] = 2
+    session["early_stopped"] = False
+    session["early_stop_reason"] = None
+    session["continued_at"] = _utc_now_iso()
+    session.setdefault("rounds", {})["round_2"] = round2_results
+    session["ok"] = any(r.get("ok") for r in round2_results.values())
+    return _persist_session(repo_root, session_dir, session, save_to=save_to)

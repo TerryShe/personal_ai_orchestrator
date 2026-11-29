@@ -408,6 +408,7 @@ class CodexOrchTests(unittest.TestCase):
             critics = orch_council.resolve_critics("codex:theory_critic,claude:reviewer2", cfg)
 
             seen_r1_prompts: list[str] = []
+            seen_r1_sys: list[str] = []
             seen_r2_prompts: list[str] = []
             concurrent_peak = 0
             active = 0
@@ -417,15 +418,19 @@ class CodexOrchTests(unittest.TestCase):
                 nonlocal active, concurrent_peak
                 tag = str(kwargs["tag"])
                 prompt_text = str(kwargs["prompt_text"])
+                sys_text = str(kwargs.get("system_prompt") or "")
                 prov = str(kwargs["provider"])
                 if tag.startswith("r1_"):
                     with lock:
                         active += 1
                         concurrent_peak = max(concurrent_peak, active)
                         seen_r1_prompts.append(prompt_text)
+                        seen_r1_sys.append(sys_text)
                     time.sleep(0.06)
                     with lock:
                         active -= 1
+                    # Divergent verdicts so Round 2 cross-exam triggers (no early stop)
+                    verdict = "PIVOT" if prov == "codex" else "GO"
                     return {
                         "ok": True,
                         "provider": prov,
@@ -437,7 +442,7 @@ class CodexOrchTests(unittest.TestCase):
                         "session_id": f"sess-{tag}",
                         "usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 50},
                         "errors": [],
-                        "text": f"Blind critique from {tag}: Assumption 2 fails on OOD shift.\nVerdict: PIVOT",
+                        "text": f"## Steelman\nStrong case.\n\nCritique from {tag}.\nVerdict: {verdict}",
                     }
                 seen_r2_prompts.append(prompt_text)
                 return {
@@ -472,28 +477,33 @@ class CodexOrchTests(unittest.TestCase):
             )
             self.assertTrue(session["ok"])
             self.assertEqual(session["rounds_executed"], 2)
+            self.assertFalse(session["early_stopped"])
             self.assertGreaterEqual(concurrent_peak, 2)
             self.assertTrue(save_path.is_file())
             self.assertTrue(Path(session["minutes_path"]).is_file())
             self.assertEqual(session["decision_card_path"], session["minutes_path"])
 
-            # Verify North Star anchor propagated to both rounds
+            # Verify Steelman-first guardrail & North Star anchor propagated to both rounds
+            self.assertTrue(all("STEELMAN FIRST" in s for s in seen_r1_sys))
             self.assertTrue(all(north_star in p for p in seen_r1_prompts))
             self.assertTrue(all(north_star in p for p in seen_r2_prompts))
 
-            # Verify Round 2 anonymized peer headers (no raw provider names leaked in Peer headings)
+            # Verify Round 2 anonymized shuffled peer headers (no raw provider names leaked)
             self.assertEqual(len(seen_r2_prompts), 2)
             for p_text in seen_r2_prompts:
-                self.assertIn("### Peer ", p_text)
+                self.assertIn("### Peer #1", p_text)
                 self.assertNotIn("(claude/", p_text)
                 self.assertNotIn("(codex/", p_text)
 
-            # Verify human-readable minutes structure: Drift Check, Contention Matrix, R2 Audit, folded raw logs
+            # Verify human-readable minutes structure: Drift Check, Mermaid, Contention Matrix, Minority Report, ADR
             minutes_body = save_path.read_text(encoding="utf-8")
             self.assertIn("核心目标锚点与防跑偏检查", minutes_body)
             self.assertIn(north_star, minutes_body)
+            self.assertIn("```mermaid", minutes_body)
             self.assertIn("核心关注点与争论焦点矩阵", minutes_body)
+            self.assertIn("未被反驳的少数派保留意见", minutes_body)
             self.assertIn("立场演变与防奉承审计", minutes_body)
+            self.assertIn("Revisit Triggers", minutes_body)
             self.assertIn("<details>", minutes_body)
             self.assertIn("`PIVOT`", minutes_body)
 
@@ -516,6 +526,106 @@ class CodexOrchTests(unittest.TestCase):
             # Verify `collect_report` ignores `_council`
             rep = codex_orch.collect_report(runs_dir=root / ".agent_runs")
             self.assertEqual(rep["tickets"], [])
+
+    def test_council_early_stop_and_human_steering_pause_continue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cfg = orch_config.load_project_config(root)
+            critics = orch_council.resolve_critics("codex:reviewer2,codex:premortem", cfg)
+
+            # 1) Unanimous Round 1 verdict triggers automatic Early Stopping (skips Round 2)
+            calls: list[str] = []
+
+            def unanimous_invoker(**kwargs: object) -> dict:
+                calls.append(str(kwargs["tag"]))
+                return {
+                    "ok": True,
+                    "provider": str(kwargs["provider"]),
+                    "exit_code": 0,
+                    "duration_seconds": 0.01,
+                    "timed_out": False,
+                    "model": "mock",
+                    "effort": "high",
+                    "session_id": "s1",
+                    "usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 10},
+                    "errors": [],
+                    "text": "## Steelman\nClear.\n\nFatal flaw.\nVerdict: KILL",
+                }
+
+            s_es = orch_council.run_council(
+                repo_root=root,
+                topic="early-stop-check",
+                pitch="Bad idea.",
+                cfg=cfg,
+                mode="research",
+                critics=critics,
+                rounds=2,
+                early_stop=True,
+                invoker=unanimous_invoker,
+            )
+            self.assertTrue(s_es["early_stopped"])
+            self.assertEqual(s_es["rounds_executed"], 1)
+            self.assertEqual(len(calls), 2)
+            self.assertIn("自动早停", Path(s_es["minutes_path"]).read_text(encoding="utf-8"))
+
+            # 2) Co-STORM pause_after_r1 -> Human Moderator steering -> continue_council Round 2
+            r2_received_prompts: list[str] = []
+            r1_sys_seen: list[str] = []
+
+            def steering_invoker(**kwargs: object) -> dict:
+                tag = str(kwargs["tag"])
+                if tag.startswith("r1_"):
+                    r1_sys_seen.append(str(kwargs.get("system_prompt") or ""))
+                else:
+                    r2_received_prompts.append(str(kwargs["prompt_text"]))
+                return {
+                    "ok": True,
+                    "provider": str(kwargs["provider"]),
+                    "exit_code": 0,
+                    "duration_seconds": 0.01,
+                    "timed_out": False,
+                    "model": "mock",
+                    "effort": "high",
+                    "session_id": tag,
+                    "usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 10},
+                    "errors": [],
+                    "text": f"## Steelman\nUnderstood.\n\nReply {tag}.\nVerdict: PIVOT",
+                }
+
+            save_md = root / "docs" / "council" / "steered.md"
+            s_paused = orch_council.run_council(
+                repo_root=root,
+                topic="steered-arch",
+                pitch="Switch to SQLite.",
+                north_star="Single-node local durability.",
+                cfg=cfg,
+                mode="architecture",
+                critics=critics,
+                rounds=2,
+                pause_after_r1=True,
+                save_to=save_md,
+                invoker=steering_invoker,
+            )
+            self.assertEqual(s_paused["status"], "PAUSED_AFTER_R1")
+            self.assertEqual(s_paused["rounds_executed"], 1)
+            self.assertTrue(any("Premortem Risk Analyst" in s for s in r1_sys_seen))
+            self.assertIn("等待人类中途纠偏", save_md.read_text(encoding="utf-8"))
+
+            steer_msg = "Ignore multi-node sharding; focus strictly on crash recovery."
+            s_done = orch_council.continue_council(
+                repo_root=root,
+                session_ref="latest",
+                cfg=cfg,
+                steer=steer_msg,
+                invoker=steering_invoker,
+            )
+            self.assertEqual(s_done["status"], "COMPLETED")
+            self.assertEqual(s_done["rounds_executed"], 2)
+            self.assertEqual(len(r2_received_prompts), 2)
+            self.assertTrue(all(steer_msg in p for p in r2_received_prompts))
+            final_md = save_md.read_text(encoding="utf-8")
+            self.assertIn(steer_msg, final_md)
+            self.assertIn("Round 2 交叉质询", final_md)
 
 
 if __name__ == "__main__":
