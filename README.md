@@ -72,3 +72,9 @@ codex-orch escalate --ticket T1 --dry-run
 codex-orch quota
 codex-orch report
 ```
+
+---
+
+## License
+
+Released under the [MIT License](./LICENSE) © 2026 TerryShe.
