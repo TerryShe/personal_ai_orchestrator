@@ -65,7 +65,9 @@ research_critic = "codex"
 council_critics = ["codex:reviewer2"]
 
 [council]
-default_mode = "research"
+# "auto" selects by project profile (engineering->architecture, research->research, hybrid->decision)
+# or pin explicitly to "research" | "architecture" | "decision" | "debug"
+default_mode = "auto"
 max_rounds = 2
 anonymize_peers = true
 timeout = 300

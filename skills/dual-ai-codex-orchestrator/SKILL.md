@@ -9,10 +9,10 @@ description: >-
   quota and task cost/duration reports.
 ---
 
-# Dual-AI Codex Orchestrator (`v1.3.0`)
+# Dual-AI Codex Orchestrator (`v1.4.0`)
 
 Use this workflow to manage **Build Mode** software engineering in **any** repository with strict role separation, isolated Git worktrees, declarative 0-token gates, screenshot-in-the-loop UI fixes, parallel Task DAG execution, deterministic complexity routing, and auditable review loops.
-> For pre-coding **research idea vetting** or **multi-model architecture debates** (`Council` mode), use the sibling **`research-council`** skill (`codex-orch council`) so engineering and research workflows stay cleanly separated.
+> For pre-coding high-stakes deliberation (**research vetting**, **architecture trade-offs**, **major decisions**, or **stubborn root-cause debugging**), use the sibling **`ai-council`** skill (`codex-orch council`) to generate human-readable **Council Minutes** with Drift Check and Contention Matrix before touching code.
 
 ## Role Boundaries
 

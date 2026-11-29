@@ -1642,16 +1642,18 @@ def cmd_council(args: argparse.Namespace) -> int:
     evidence_text = "\n\n".join(evidence_blocks)
 
     council_cfg = cfg.get("council") or {}
-    mode = args.council_mode or str(council_cfg.get("default_mode") or "research")
+    mode = orch_council.resolve_council_mode(args.council_mode, cfg)
     rounds = args.rounds if args.rounds is not None else 1
     capped_rounds = max(1, min(rounds, orch_council.MAX_COUNCIL_ROUNDS))
     anonymize = not args.no_anonymize if args.no_anonymize else bool(council_cfg.get("anonymize_peers", True))
+    north_star = str(args.north_star or "").strip()
 
     if args.dry_run:
         preview = {
             "dry_run": True,
             "topic": args.topic,
             "mode": mode,
+            "north_star": north_star or None,
             "rounds": capped_rounds,
             "anonymize_peers": anonymize,
             "evidence_files": args.evidence_file or [],
@@ -1673,6 +1675,7 @@ def cmd_council(args: argparse.Namespace) -> int:
         mode=mode,
         critics=critics,
         evidence=evidence_text,
+        north_star=north_star,
         rounds=capped_rounds,
         timeout=args.timeout,
         anonymize_peers=anonymize,
@@ -1681,7 +1684,7 @@ def cmd_council(args: argparse.Namespace) -> int:
     if args.format == "json":
         print(json.dumps(session, indent=2, ensure_ascii=False))
     else:
-        print(Path(session["decision_card_path"]).read_text(encoding="utf-8"))
+        print(Path(session["minutes_path"]).read_text(encoding="utf-8"))
     return 0 if session.get("ok") else 1
 
 
@@ -1808,7 +1811,7 @@ def _add_exec_common_args(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codex-orch",
-        description="Global orchestrator CLI (v1.3.0) for dual/multi-AI engineering & research workflows.",
+        description="Global orchestrator CLI (v1.4.0) for adaptive multi-AI engineering, research & decision workflows.",
     )
     sub = parser.add_subparsers(dest="mode", required=True)
 
@@ -1837,22 +1840,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cn = sub.add_parser(
         "council",
-        help="Run blind-first, anti-sycophancy multi-model critique (research vetting / architecture debate)",
+        help="Run blind-first multi-model Council (research/architecture/decision/debug) and emit human-readable minutes",
     )
-    p_cn.add_argument("--topic", required=True, help="Short topic slug/title (e.g. sparse-routing-idea)")
-    p_cn.add_argument("--pitch", help="Inline idea pitch / proposal text")
-    p_cn.add_argument("--pitch-file", help="Path to idea pitch Markdown file")
+    p_cn.add_argument("--topic", required=True, help="Short topic slug/title (e.g. auth-design-tradeoff)")
+    p_cn.add_argument("--pitch", help="Inline proposal / problem statement text")
+    p_cn.add_argument("--pitch-file", help="Path to proposal / pitch Markdown file")
+    p_cn.add_argument(
+        "--north-star",
+        help="Explicit core objective & non-negotiables anchored in every round to prevent topic drift",
+    )
     p_cn.add_argument(
         "--evidence-file",
         action="append",
         default=[],
-        help="Grounding literature/context file(s) to anchor critique (repeatable)",
+        help="Grounding literature/logs/context file(s) to anchor critique (repeatable)",
     )
     p_cn.add_argument(
         "--mode",
         dest="council_mode",
         choices=orch_council.VALID_COUNCIL_MODES,
-        help="Evaluation rubric: research (default) or architecture",
+        help="Evaluation rubric: research | architecture | decision | debug (defaults by project profile)",
     )
     p_cn.add_argument(
         "--critics",

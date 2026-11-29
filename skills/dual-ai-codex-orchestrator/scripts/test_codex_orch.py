@@ -407,6 +407,7 @@ class CodexOrchTests(unittest.TestCase):
             cfg = orch_config.load_project_config(root)
             critics = orch_council.resolve_critics("codex:theory_critic,claude:reviewer2", cfg)
 
+            seen_r1_prompts: list[str] = []
             seen_r2_prompts: list[str] = []
             concurrent_peak = 0
             active = 0
@@ -421,6 +422,7 @@ class CodexOrchTests(unittest.TestCase):
                     with lock:
                         active += 1
                         concurrent_peak = max(concurrent_peak, active)
+                        seen_r1_prompts.append(prompt_text)
                     time.sleep(0.06)
                     with lock:
                         active -= 1
@@ -435,7 +437,7 @@ class CodexOrchTests(unittest.TestCase):
                         "session_id": f"sess-{tag}",
                         "usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 50},
                         "errors": [],
-                        "text": f"Blind critique from {tag}: Assumption 2 fails on OOD shift. Verdict: PIVOT.",
+                        "text": f"Blind critique from {tag}: Assumption 2 fails on OOD shift.\nVerdict: PIVOT",
                     }
                 seen_r2_prompts.append(prompt_text)
                 return {
@@ -449,17 +451,19 @@ class CodexOrchTests(unittest.TestCase):
                     "session_id": f"sess-{tag}",
                     "usage": {"input_tokens": 120, "cached_input_tokens": 0, "output_tokens": 60},
                     "errors": [],
-                    "text": f"Rebuttal from {tag}: Holding firm on PIVOT.",
+                    "text": f"Rebuttal from {tag}: HELD_FIRM.\nVerdict: PIVOT",
                 }
 
-            save_path = root / "docs" / "research" / "test-vet.md"
+            save_path = root / "docs" / "council" / "test-minutes.md"
+            north_star = "Keep latency under 50ms while handling OOD shift without retraining."
             session = orch_council.run_council(
                 repo_root=root,
                 topic="ood-routing",
                 pitch="We propose dynamic routing for OOD tasks.",
                 evidence="Baseline paper X (2025) achieves 84%.",
+                north_star=north_star,
                 cfg=cfg,
-                mode="research",
+                mode="decision",
                 critics=critics,
                 rounds=5,  # must be hard-capped at 2
                 anonymize_peers=True,
@@ -470,13 +474,45 @@ class CodexOrchTests(unittest.TestCase):
             self.assertEqual(session["rounds_executed"], 2)
             self.assertGreaterEqual(concurrent_peak, 2)
             self.assertTrue(save_path.is_file())
-            self.assertTrue(Path(session["decision_card_path"]).is_file())
+            self.assertTrue(Path(session["minutes_path"]).is_file())
+            self.assertEqual(session["decision_card_path"], session["minutes_path"])
+
+            # Verify North Star anchor propagated to both rounds
+            self.assertTrue(all(north_star in p for p in seen_r1_prompts))
+            self.assertTrue(all(north_star in p for p in seen_r2_prompts))
+
             # Verify Round 2 anonymized peer headers (no raw provider names leaked in Peer headings)
             self.assertEqual(len(seen_r2_prompts), 2)
             for p_text in seen_r2_prompts:
                 self.assertIn("### Peer ", p_text)
                 self.assertNotIn("(claude/", p_text)
                 self.assertNotIn("(codex/", p_text)
+
+            # Verify human-readable minutes structure: Drift Check, Contention Matrix, R2 Audit, folded raw logs
+            minutes_body = save_path.read_text(encoding="utf-8")
+            self.assertIn("核心目标锚点与防跑偏检查", minutes_body)
+            self.assertIn(north_star, minutes_body)
+            self.assertIn("核心关注点与争论焦点矩阵", minutes_body)
+            self.assertIn("立场演变与防奉承审计", minutes_body)
+            self.assertIn("<details>", minutes_body)
+            self.assertIn("`PIVOT`", minutes_body)
+
+            # Verify profile-aware auto mode resolution & verdict extraction
+            self.assertEqual(
+                orch_council.resolve_council_mode(None, {"project": {"profile": "engineering"}, "council": {"default_mode": "auto"}}),
+                "architecture",
+            )
+            self.assertEqual(
+                orch_council.resolve_council_mode(None, {"project": {"profile": "research"}, "council": {"default_mode": "auto"}}),
+                "research",
+            )
+            self.assertEqual(
+                orch_council.resolve_council_mode(None, {"project": {"profile": "hybrid"}, "council": {"default_mode": "auto"}}),
+                "decision",
+            )
+            self.assertEqual(orch_council.resolve_council_mode("debug", cfg), "debug")
+            self.assertEqual(orch_council.extract_verdict("Conclusion\nVerdict: NEED_INFO"), "NEED_INFO")
+
             # Verify `collect_report` ignores `_council`
             rep = codex_orch.collect_report(runs_dir=root / ".agent_runs")
             self.assertEqual(rep["tickets"], [])

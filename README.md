@@ -7,22 +7,22 @@
 
 一个轻量、零外部依赖的 **多 AI 协同工作流框架**（Antigravity 全局插件 + `codex-orch` 命令行工具）。
 
-它的核心理念很简单：**你不需要记住一堆命令或参数，平时只管用自然语言提需求**——系统会根据你的项目类型（工程 / 科研 / 混合）和当前意图，自动决定是直接回答、拉多模型先辩论把关，还是开隔离工作区并行写代码并做独立审查。
+它的核心理念很简单：**你不需要记住一堆命令或参数，平时只管用自然语言提需求**——系统会根据你的项目类型（工程 / 科研 / 混合）和当前意图，自动决定是直接回答、拉多模型先开会辩论并输出可读纪要，还是开隔离工作区并行写代码并做独立审查。
 
 ---
 
 ## 为什么需要它？
 
-用 AI 做真实项目或科研时，经常会遇到 4 个让人头疼的问题：
+用 AI 做真实项目、重大决策或科研时，经常会遇到 4 个痛点：
 
 1. **“既当运动员又当裁判”**：同一个 AI 写完代码自己说“没问题”，有时甚至为了跑通测试偷偷改弱断言。
-2. **“聊科研太爱夸人”**：你丢给 AI 一个不太成熟的 Idea，它顺着你说“太有创新性了”，结果白跑两周实验才发现早有论文做过或假设根本不成立。
+2. **“爱拍马屁 + 黑盒讨论容易跑偏”**：你丢给 AI 一个想法，它顺着你说“太棒了”；就算拉多个模型讨论，要么只给一句黑盒结论，要么甩出几千字聊天记录，你根本不知道它们吵了什么、核心方向有没有被带偏。
 3. **“多任务打架”**：同时改两个功能或开多个会话时，Git 分支切来切去互相覆盖。
 4. **“换台电脑就重配一遍”**：脚本、规范、本机路径全散落在各个仓库里，多机同步很麻烦。
 
 **Personal AI Orchestrator** 用一套极简底座同时解决这 4 件事：
 - **规划审查与写代码分离**：主控 AI（Antigravity / Gemini）负责拆需求、审 Diff、跑本地测试门禁；编码 AI（本机 `codex` CLI）在隔离的 Git Worktree 里专心写代码。
-- **科研立项先过“严厉审稿人”**：写代码前，先拉文献底稿，再让外部模型做**防奉承、限 2 轮**的盲审挑刺，直接给 **`GO / PIVOT / KILL`** 结论和最小证伪实验。
+- **动手前先过通用 AI Council，并交付《人类可读会议纪要》**：不只是科研——只要是**高不确定性、做错返工贵**的事（科研立项、架构选型、重大决策、疑难 Bug 会诊），先锁死你的核心目标（North Star），让外部模型盲审挑刺（限 2 轮防奉承），最后交给你一份自带**防跑偏自检、争论焦点矩阵、立场变化审计**的清晰纪要，原始发言折叠可溯源。
 - **科研与工程规则解耦**：科研项目不需要写繁琐的工程任务单；工程项目也不会丢掉严格门禁。
 - **零依赖、可多机同步**：纯 Python 3.12 标准库，一个 `git pull` 自动同步全部电脑。
 
@@ -36,18 +36,18 @@
 flowchart LR
     You["你用自然语言提需求"] --> Router{"自动判断意图 & 项目类型"}
     Router -->|"提问 / 查资料 / 改一两行"| Direct["Direct 直出<br/>零多余流程，直接搞定"]
-    Router -->|"评估科研 Idea / 重大选型"| Council["Council 思辨<br/>只动脑不改代码，限 2 轮盲审<br/>输出 GO / PIVOT / KILL"]
+    Router -->|"科研 / 架构 / 重大决策 / 疑难会诊"| Council["Council 多模型思辨<br/>锁死目标，只动脑不改代码<br/>交付可读纪要 + 防跑偏检查"]
     Router -->|"明确开发 / 跑实验 / 修 Bug"| Build["Build 隔离构建<br/>独立 Worktree 写码 + 门禁 + Diff 审查"]
-    Council -->|"你拍板 GO"| Build
+    Council -->|"你审完纪要拍板 GO"| Build
 ```
 
 ### 角色分工
 
 | 角色 | 负责什么 | 当前默认实现 |
 | :--- | :--- | :--- |
-| **你（决策者）** | 定方向、拍板 `GO / PIVOT / KILL`、掌控关键里程碑 | 人类 |
-| **主控 / 架构师 / 审稿主席** | 拆任务、查文献、定难度档位、独立审查 `git diff`、控制合并 | Antigravity（Gemini） |
-| **执行工程师 / 外部审稿人** | 在隔离目录里写代码与测试，或扮演严厉 Reviewer #2 挑刺 | 本机 OpenAI `codex` CLI |
+| **你（决策者）** | 定核心目标、看会议纪要纠偏/拍板 `GO / PIVOT / KILL` | 人类 |
+| **主控 / 架构师 / 会议主席** | 拆任务、查证据、写可读会议纪要（含防跑偏审计）、独立审 Diff | Antigravity（Gemini） |
+| **执行工程师 / 外部审稿人** | 在隔离目录里写代码与测试，或扮演严厉审稿人/盲诊专家挑刺 | 本机 OpenAI `codex` CLI |
 | **扩展席位（已预留接口）** | 跨家族异构辩论（防回音室），或与 Codex 互换编码/审查角色 | 本机 `claude` CLI（随时一行开启） |
 
 ---
@@ -69,7 +69,7 @@ cd ~/personal_ai_orchestrator
 
 > 默认采用**软链安装**：以后你在任意电脑执行 `git pull`，Antigravity 插件和全局 `codex-orch` 命令都会自动更新。
 
-检查一下环境是否就绪：
+检查环境是否就绪：
 
 ```bash
 codex-orch providers
@@ -101,15 +101,26 @@ codex-orch init --profile hybrid
 
 ## 四个最常见的真实使用场景
 
-### 场景 1：聊出一个科研 Idea，想知道值不值得做（Council 模式）
+### 场景 1：任何重要决策/科研/架构/疑难会诊，先开 AI Council 拿《会议纪要》
 
-> **你只需要说**：“我有个新想法：用 XXX 替代 YYY 来降低长上下文显存，帮我看看值不值得当论文方向。”
+Council **不限于科研**，覆盖 4 类“做错返工成本高”的高频场景：
 
-**系统会自动帮你做**：
-1. 先联网/查资料整理一份简短的**真实文献底稿**（避免 AI 凭空编造“创新点”）。
-2. 向你一句话确认后，调用 `codex-orch council`（严格只读，绝不改动仓库文件），让外部模型扮演**严厉顶会审稿人（Reviewer #2）**，围绕 5 个维度挑刺：新颖性碰撞、核心假设反例、基线公平性、最小证伪实验成本、以及最终裁决。
-3. 最多交锋 2 轮（防止模型聊多了开始互相奉承），最后交给你一张 **`GO / PIVOT / KILL` 决策卡 + 24–48 小时最小验证实验方案**。
-4. 只有当你拍板 `GO`，才会进入实验代码编写；并且审查重点自动放在**科研诚信检查**（随机种子有没有固定、有没有数据泄露、有没有偷偷改评测指标、图表和原始日志是否一致）。
+| 模式 | 什么时候触发 | 审稿重点 |
+| :--- | :--- | :--- |
+| **`research`** | 科研 Idea 立项、论文假设、实验设计 | 新颖性碰撞、核心假设反例、基线公平性、最小证伪实验 |
+| **`architecture`** | 技术选型、存储/并发设计、重构 vs 重写 | 瓶颈匹配度、生产故障模式、更简替代方案、回滚安全性 |
+| **`decision`** | 产品路线取舍、需求优先级、重大策略权衡 | 目标是否跑偏、隐性机会成本、可逆性判断、低成本试探 |
+| **`debug`** | 卡了很久查不清根因的疑难 Bug / 指标异常 | 独立盲诊 Top-3 根因假设（打破锚定思维）+ 最小定位实验 |
+
+> **你只需要说**：“我想把本地存储从 JSON 换成 SQLite，但不确定复杂度值不值，帮我开个 Council 评估一下。”（或提出科研 Idea / 甩出疑难 Bug 日志）
+
+**你会拿到一份专门给人类阅读的《Council 会议纪要》（`council_minutes.md`）**：
+1. **核心目标锚点与防跑偏检查（North Star & Drift Check）**：把你的原始目标写死在顶部，明确标注讨论有没有偏题、哪些越界发散已被剔除隔离。
+2. **30 秒决策摘要**：各方审稿结论速览表 + 主席一句话建议（`GO` / `PIVOT` / `KILL` / `NEED_INFO`）。
+3. **核心关注点与争论焦点矩阵**：一张表摊开“大家在吵什么、各自论据是什么、哪里已达成共识、哪里仍有尖锐分歧”。
+4. **立场演变与防奉承审计**（2 轮辩论时）：记录谁坚持了立场、谁因具体证据改口，若出现无依据迎合直接标红预警。
+5. **最小验证动作 & 待你拍板的问题**：给出成本最低的决胜检验方案 + 1–3 个只需你定方向的问题。
+6. **完整原始发言存档**：所有模型的 Round 1 / Round 2 原话收在折叠区（`<details>`），既不糊脸、又能随时逐字溯源。
 
 ---
 
@@ -123,8 +134,8 @@ codex-orch init --profile hybrid
    - 常规功能（单子系统 / 接口 / UI）→ `medium`（`gpt-6.2-astra · high`）
    - 高难攻坚（并发 / 安全 / 复杂排障）→ `hard`（`gpt-6.2-astra · xhigh / max / ultra`）
 2. **Git Worktree 物理隔离**：在 `.worktrees/<TICKET>` 独立目录里让 Codex 写代码，你的主工作区稳稳停留在 `main`，开多个窗口也不会互相覆盖。
-3. **0-Token 门禁 + 独立审查**：代码写完先自动跑你在 `codex-orch.toml` 里配好的 `lint / test / build`（不花大模型 Token），再由 Antigravity 逐行审 `git diff`，重点拦截“删测试/改弱断言”等投机行为。
-4. **自动检查点与卡壳破局**：每轮改动自动打回滚点；如果某个 Bug 连卡 2 轮解不开，自动升档并切新线程带着失败摘要重新排查，避免在死胡同里空转。
+3. **0-Token 门禁 + 独立审查**：代码写完先自动跑你在 `codex-orch.toml` 里配好的 `lint / test / build`（不花大模型 Token），再由 Antigravity 逐行审 `git diff`，工程项目拦截“删测试/改弱断言”，科研项目重点查“固定种子/零数据泄露/未篡改评测逻辑”。
+4. **自动检查点与卡壳破局**：每轮改动自动打回滚点；连卡 2 轮解不开时自动升档并换新线程带摘要重排，避免在死胡同空转。
 5. **UI 看图修界面**：遇到前端/Android 界面问题，可以直接把截图传给 Codex（`--image`）对照修复。
 
 ---
@@ -141,7 +152,7 @@ flowchart LR
     T3 --> T4
 ```
 
-- 在一个 TOML 文件里声明任务依赖（参考 [DAG_EXAMPLE.toml](./skills/dual-ai-codex-orchestrator/resources/DAG_EXAMPLE.toml)）。
+- 在 TOML 文件里声明任务依赖（参考 [DAG_EXAMPLE.toml](./skills/dual-ai-codex-orchestrator/resources/DAG_EXAMPLE.toml)）。
 - 同一波里互不依赖的任务（如 `T2` 和 `T3`）会在**各自的独立 Worktree 里同时跑 Codex**。
 - **默认波次守门**：每波跑完自动暂停等你/主控审查合入，确认没问题再一键续跑下一波（对高置信 CI 流水线也支持开启 `--auto-merge` 全自动推进）。
 
@@ -150,10 +161,10 @@ flowchart LR
 ### 场景 4：多机同步 & 以后一键接入 Claude
 
 - **多机差异不冲突**：
-  - `codex-orch.toml` 提交进 Git，全团队/全电脑共享门禁、环境钩子和模型档位；
+  - `codex-orch.toml` 提交进 Git，全电脑共享门禁、环境钩子和模型档位；
   - `codex-orch.local.toml` 自动被 `.gitignore` 忽略，专门放某台电脑独有的路径（如本机 `JAVA_HOME`、代理、超时或额度阈值）。
 - **以后想接入 Claude（零改代码）**：
-  本框架已预置好 Claude Code CLI（`claude -p --output-format json`）的只读协议适配器。等你哪天想让 **Claude + Codex** 组队做异构双盲科研辩论，只需在 `codex-orch.local.toml` 加上几行：
+  本框架已预置好 Claude Code CLI（`claude -p --output-format json`）的只读协议适配器。等你哪天想让 **Claude + Codex** 组队做异构双盲辩论，只需在 `codex-orch.local.toml` 加上几行：
 
   ```toml
   [providers.claude]
@@ -181,13 +192,17 @@ codex-orch providers
 codex-orch quota
 codex-orch report
 
-# 科研 Idea / 架构方案只读评审（支持 --dry-run 预览）
-codex-orch council --topic my-idea \
+# 通用 AI Council（mode 支持 research | architecture | decision | debug；--north-star 锁死目标防跑偏）
+codex-orch council --topic storage-tradeoff \
+  --mode architecture \
+  --north-star "单机零运维持久化，读延迟 < 10ms，无需外部数据库服务" \
   --pitch-file pitch.md --evidence-file evidence.md \
-  --mode research --rounds 1 --save-to docs/research/my-idea-vet.md
+  --rounds 1 --save-to docs/council/storage-tradeoff-minutes.md
 
 # 异构双盲交叉质询（硬上限 2 轮，隐去模型名）
-codex-orch council --topic my-idea \
+codex-orch council --topic sparse-routing \
+  --mode research \
+  --north-star "不重训模型的前提下降低 >=40% KV 显存且 PPL 损失 <0.1" \
   --pitch-file pitch.md --evidence-file evidence.md \
   --critics claude:reviewer2,codex:theory_critic --rounds 2
 
@@ -242,6 +257,11 @@ effort = "high"
 [tiers.hard]
 model = "gpt-6.2-astra"
 effort = "xhigh"
+
+[council]
+default_mode = "auto"     # auto | research | architecture | decision | debug
+max_rounds = 2
+anonymize_peers = true
 ```
 
 完整模板见 [CONFIG_TEMPLATE.toml](./skills/dual-ai-codex-orchestrator/resources/CONFIG_TEMPLATE.toml)。
@@ -258,7 +278,7 @@ personal_ai_orchestrator/
 ├── plugin.json                              # Antigravity 插件清单
 ├── install.sh / uninstall.sh / Makefile     # 安装、卸载与测试入口
 ├── skills/
-│   ├── dual-ai-codex-orchestrator/          # [工程 Skill] Build 模式、Worktree、DAG
+│   ├── dual-ai-codex-orchestrator/          # [构建 Skill] Build 模式、Worktree、DAG
 │   │   ├── SKILL.md
 │   │   ├── resources/                       # 配置、DAG、研究 Pitch 与 GEMINI.md 模板
 │   │   └── scripts/
@@ -267,9 +287,9 @@ personal_ai_orchestrator/
 │   │       ├── orch_worktree.py             # Worktree、门禁与 Checkpoint
 │   │       ├── orch_dag.py                  # DAG 拓扑分波与并行调度
 │   │       ├── orch_providers.py            # 多 CLI 适配器（Codex / Claude / Gemini）
-│   │       ├── orch_council.py              # 防奉承盲审与交叉质询协议
+│   │       ├── orch_council.py              # 通用 AI Council 与人类可读纪要引擎
 │   │       └── test_codex_orch.py           # 零依赖单元测试套件
-│   └── research-council/                    # [科研 Skill] 仅在讨论 Idea/架构辩论时加载
+│   └── ai-council/                          # [思辨 Skill] 科研/架构/重大决策/疑难会诊按需加载
 │       └── SKILL.md
 └── LICENSE
 ```

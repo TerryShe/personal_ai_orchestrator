@@ -65,7 +65,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "council_critics": ["codex:reviewer2"],
     },
     "council": {
-        "default_mode": "research",
+        "default_mode": "auto",
         "max_rounds": 2,
         "anonymize_peers": True,
         "timeout": 300,
