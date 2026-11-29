@@ -1668,9 +1668,13 @@ def cmd_council(args: argparse.Namespace) -> int:
         print("Council error: --topic is required unless --continue-session is provided.", file=sys.stderr)
         return 2
 
+    council_cfg = cfg.get("council") or {}
     try:
+        mode = orch_council.resolve_council_mode(args.council_mode, cfg)
         pitch_text = read_prompt(args.pitch, args.pitch_file, base_dir=repo_root)
-        critics = orch_council.resolve_critics(args.critics, cfg)
+        critics = orch_council.resolve_critics(
+            args.critics, cfg, mode=mode, tier=args.tier, effort=args.effort
+        )
     except (FileNotFoundError, ValueError) as exc:
         print(f"Council error: {exc}", file=sys.stderr)
         return 2
@@ -1686,8 +1690,6 @@ def cmd_council(args: argparse.Namespace) -> int:
         evidence_blocks.append(f"### Source: `{raw_ev}`\n{ev_path.read_text(encoding='utf-8').strip()}")
     evidence_text = "\n\n".join(evidence_blocks)
 
-    council_cfg = cfg.get("council") or {}
-    mode = orch_council.resolve_council_mode(args.council_mode, cfg)
     rounds = args.rounds if args.rounds is not None else 1
     capped_rounds = max(1, min(rounds, orch_council.MAX_COUNCIL_ROUNDS))
     anonymize = not args.no_anonymize if args.no_anonymize else bool(council_cfg.get("anonymize_peers", True))
@@ -1921,6 +1923,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_cn.add_argument(
         "--critics",
         help="Comma-separated critics `<provider>[:<role>[:<model>[:<effort>]]]` (e.g. codex:reviewer2,codex:premortem or claude:reviewer2,codex:theory_critic)",
+    )
+    p_cn.add_argument(
+        "--tier",
+        choices=tuple(TIER_PRESETS.keys()),
+        help="Council difficulty tier for Codex critics (default: research->hard [astra/xhigh], others->medium [astra/high])",
+    )
+    p_cn.add_argument(
+        "--effort",
+        choices=EFFORT_LEVELS,
+        help="Override reasoning effort for council critics (e.g. xhigh|max|ultra; auto-capped to max for Claude)",
     )
     p_cn.add_argument(
         "--rounds",

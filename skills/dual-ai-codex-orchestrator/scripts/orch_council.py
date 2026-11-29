@@ -42,6 +42,13 @@ PROFILE_DEFAULT_COUNCIL_MODE: dict[str, str] = {
     "hybrid": "decision",
 }
 
+MODE_DEFAULT_COUNCIL_TIER: dict[str, str] = {
+    "research": "hard",        # gpt-6.2-astra (xhigh) — high-stakes scientific direction vetting
+    "architecture": "medium",  # gpt-6.2-astra (high)
+    "decision": "medium",      # gpt-6.2-astra (high)
+    "debug": "medium",         # gpt-6.2-astra (high)
+}
+
 PERSONA_INSTRUCTIONS: dict[str, str] = {
     "reviewer2": (
         "You are an uncompromising top-tier venue Reviewer #2 / Area Chair. "
@@ -221,8 +228,20 @@ def parse_critic_spec(raw: str, idx: int = 0) -> dict[str, Any]:
 def resolve_critics(
     critics_arg: str | None,
     cfg: dict[str, Any],
+    *,
+    mode: str | None = None,
+    tier: str | None = None,
+    effort: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Resolve critic list from CLI flag or `codex-orch.toml` `[roles].council_critics`."""
+    """Resolve critic list and apply tier/effort defaults cleanly per provider.
+
+    Precedence per critic:
+      1. Explicit per-critic `provider:role:model:effort`
+      2. CLI `--tier` / `--effort` (for `codex`, applies `(model, effort)` from `[tiers]`;
+         for non-Codex providers like `claude`, preserves their own default model and applies `effort`)
+      3. Mode default tier (`research` -> `hard` [`gpt-6.2-astra`/`xhigh`]; others -> `medium` [`gpt-6.2-astra`/`high`])
+      4. Provider `[providers.<name>]` defaults
+    """
     if critics_arg:
         raw_items = [item.strip() for item in critics_arg.split(",") if item.strip()]
     else:
@@ -236,7 +255,32 @@ def resolve_critics(
 
     if not raw_items:
         raise ValueError("At least one critic must be specified for council.")
-    return [parse_critic_spec(item, idx=i) for i, item in enumerate(raw_items)]
+
+    tiers_cfg = cfg.get("tiers") or {}
+    eff_tier = tier or (MODE_DEFAULT_COUNCIL_TIER.get(mode, "medium") if mode else None)
+    tier_spec = tiers_cfg.get(eff_tier) if (eff_tier and isinstance(tiers_cfg.get(eff_tier), dict)) else {}
+    tier_model = str(tier_spec["model"]) if tier_spec.get("model") else None
+    tier_effort = str(tier_spec["effort"]) if tier_spec.get("effort") else None
+
+    providers_cfg = cfg.get("providers") or {}
+    resolved: list[dict[str, Any]] = []
+    for i, item in enumerate(raw_items):
+        c = parse_critic_spec(item, idx=i)
+        prov_spec = providers_cfg.get(c["provider"]) if isinstance(providers_cfg.get(c["provider"]), dict) else {}
+        if c["provider"] == "codex":
+            if not c["model"]:
+                c["model"] = tier_model or (str(prov_spec["default_model"]) if prov_spec.get("default_model") else None)
+            if not c["effort"]:
+                c["effort"] = effort or tier_effort or (str(prov_spec["default_effort"]) if prov_spec.get("default_effort") else None)
+        else:
+            if not c["model"] and prov_spec.get("default_model"):
+                c["model"] = str(prov_spec["default_model"])
+            if not c["effort"]:
+                c["effort"] = effort or (str(prov_spec["default_effort"]) if prov_spec.get("default_effort") else tier_effort)
+        if eff_tier:
+            c["tier"] = eff_tier
+        resolved.append(c)
+    return resolved
 
 
 def _persona_prompt(role: str) -> str:
@@ -396,7 +440,10 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
         v1 = o1.get("verdict") or extract_verdict(str(o1.get("text") or ""))
         dur1 = f"{o1.get('duration_seconds', 0.0):.1f}s"
         v2 = (o2.get("verdict") or extract_verdict(str(o2.get("text") or ""))) if o2 else "-"
-        prof = f"{c['provider']}/{o1.get('model') or c.get('model') or 'default'} (`{c['role']}`)"
+        used_model = o1.get("model") or c.get("model") or "default"
+        used_effort = o1.get("effort") or c.get("effort")
+        eff_suffix = f" ({used_effort})" if used_effort else ""
+        prof = f"`{c['provider']}/{used_model}{eff_suffix}` (`{c['role']}`)"
         lines.append(f"| `{c['peer_label']}` | {prof} | {st1} | `{v1}` | {dur1} | `{v2}` |")
 
     # Compact Mermaid overview skeleton (Chair enriches labels during synthesis)
@@ -471,8 +518,11 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
         cid = c["id"]
         o1 = r1.get(cid) or {}
         v1 = o1.get("verdict") or extract_verdict(str(o1.get("text") or ""))
+        m1 = o1.get("model") or c.get("model") or "default"
+        e1 = o1.get("effort") or c.get("effort")
+        prof1 = f"`{c['provider']}/{m1}` (`{e1}`)" if e1 else f"`{c['provider']}/{m1}`"
         lines.append(
-            f"<details>\n<summary><strong>Round 1 — {c['peer_label']} (`{c['provider']}` / `{c['role']}` · Verdict: `{v1}`)</strong></summary>\n"
+            f"<details>\n<summary><strong>Round 1 — {c['peer_label']} ({prof1} / `{c['role']}` · Verdict: `{v1}`)</strong></summary>\n"
         )
         if o1.get("ok"):
             lines.append(str(o1.get("text") or "").strip())
@@ -487,8 +537,11 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
             if not o2:
                 continue
             v2 = o2.get("verdict") or extract_verdict(str(o2.get("text") or ""))
+            m2 = o2.get("model") or c.get("model") or "default"
+            e2 = o2.get("effort") or c.get("effort")
+            prof2 = f"`{c['provider']}/{m2}` (`{e2}`)" if e2 else f"`{c['provider']}/{m2}`"
             lines.append(
-                f"<details>\n<summary><strong>Round 2 交叉质询 — {c['peer_label']} (`{c['provider']}` / `{c['role']}` · Final: `{v2}`)</strong></summary>\n"
+                f"<details>\n<summary><strong>Round 2 交叉质询 — {c['peer_label']} ({prof2} / `{c['role']}` · Final: `{v2}`)</strong></summary>\n"
             )
             if o2.get("ok"):
                 lines.append(str(o2.get("text") or "").strip())

@@ -626,6 +626,39 @@ class CodexOrchTests(unittest.TestCase):
             final_md = save_md.read_text(encoding="utf-8")
             self.assertIn(steer_msg, final_md)
             self.assertIn("Round 2 交叉质询", final_md)
+            self.assertIn("(high)", final_md)
+
+    def test_council_tier_and_effort_routing_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = orch_config.load_project_config(Path(tmp))
+
+            # 1) Research mode defaults to hard (gpt-6.2-astra / xhigh); architecture defaults to medium (high)
+            c_res = orch_council.resolve_critics("codex:reviewer2", cfg, mode="research")
+            self.assertEqual((c_res[0]["model"], c_res[0]["effort"]), ("gpt-6.2-astra", "xhigh"))
+
+            c_arch = orch_council.resolve_critics("codex:architect", cfg, mode="architecture")
+            self.assertEqual((c_arch[0]["model"], c_arch[0]["effort"]), ("gpt-6.2-astra", "high"))
+
+            # 2) --tier simple routes codex -> gpt-6.2-sol(xhigh), WITHOUT overwriting claude's model!
+            c_mix = orch_council.resolve_critics(
+                "codex:reviewer2,claude:product_critic",
+                cfg,
+                mode="decision",
+                tier="simple",
+                effort="max",
+            )
+            self.assertEqual((c_mix[0]["model"], c_mix[0]["effort"]), ("gpt-6.2-sol", "max"))
+            self.assertEqual((c_mix[1]["model"], c_mix[1]["effort"]), ("opus", "max"))
+
+            # 3) Per-critic explicit model:effort beats --tier and --effort
+            c_exp = orch_council.resolve_critics(
+                "codex:reviewer2:gpt-6.2-astra:ultra",
+                cfg,
+                mode="research",
+                tier="simple",
+                effort="medium",
+            )
+            self.assertEqual((c_exp[0]["model"], c_exp[0]["effort"]), ("gpt-6.2-astra", "ultra"))
 
 
 if __name__ == "__main__":

@@ -25,6 +25,12 @@ Use **Council Mode** whenever a choice has **high uncertainty + high rework cost
 
 Available specialized critic personas: `reviewer2`, `premortem` (*"assume it failed 6 months from now — trace the top 3 mechanical death causes"*), `theory_critic`, `systems_critic`, `architect`, `security_critic`, `product_critic`, `debugger`.
 
+### Council Tier & Reasoning Effort Routing (Matches Build Policy)
+- **`--tier simple`** (`gpt-6.2-sol · xhigh`): quick low-cost sanity check or early screening.
+- **`--tier medium`** (`gpt-6.2-astra · high`): **default for `architecture` / `decision` / `debug`** routine reviews.
+- **`--tier hard`** (`gpt-6.2-astra · xhigh`, or `--effort max|ultra` chosen by Antigravity): **default for `research`** idea vetting and irreversible high-stakes bets.
+- Non-Codex critics (e.g., `claude`) keep their own configured model while respecting `--effort` (`ultra` auto-maps to `max`); per-critic overrides (`codex:reviewer2:gpt-6.2-astra:max`) always take highest precedence.
+
 > Before spending external model budget, confirm in **one crisp sentence** unless the user already asked for a Council.
 
 ## Step 1: Lock the North Star & Gather Evidence First
