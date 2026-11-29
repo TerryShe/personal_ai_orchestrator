@@ -290,6 +290,91 @@ class CodexOrchTests(unittest.TestCase):
             self.assertEqual(ran, ["T1", "T2"])
             self.assertEqual(s2["tasks"]["T2"]["status"], "AWAITING_REVIEW")
 
+    def test_dag_failed_upstream_recovery_unblocks_downstream_and_returns_nonzero_when_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            _init_git_repo(root)
+            cfg = orch_config.load_project_config(root)
+
+            # Intentionally list T3 before T2 to also test topological BLOCKED propagation
+            dag_toml = root / "recovery.toml"
+            dag_toml.write_text(
+                '[dag]\nname = "recovery"\nbase_ref = "main"\nmax_parallel = 2\nauto_merge = false\n'
+                '[[tasks]]\nid = "T3"\ntitle = "final"\nprompt = "p3"\ndepends_on = ["T2"]\n'
+                '[[tasks]]\nid = "T1"\ntitle = "root"\nprompt = "p1"\ndepends_on = []\n'
+                '[[tasks]]\nid = "T2"\ntitle = "mid"\nprompt = "p2"\ndepends_on = ["T1"]\n',
+                encoding="utf-8",
+            )
+            dag = orch_dag.load_dag_spec(dag_toml)
+            attempts: dict[str, int] = {"T1": 0, "T2": 0, "T3": 0}
+
+            def flaky_runner(task: dict, wt_path: Path) -> dict:
+                tid = task["id"]
+                attempts[tid] += 1
+                if tid == "T1" and attempts[tid] == 1:
+                    return {"ok": False, "exit_code": 1}
+                (wt_path / f"{tid}.txt").write_text("ok\n", encoding="utf-8")
+                orch_worktree.create_checkpoint_commit(wt_path, tid, label="done")
+                return {"ok": True, "exit_code": 0}
+
+            # 1) First run: T1 fails -> both T2 and transitive T3 become BLOCKED
+            s1 = orch_dag.execute_dag(
+                repo_root=root, dag=dag, cfg=cfg, task_runner=flaky_runner, auto_merge=False, resume=False
+            )
+            self.assertEqual(s1["tasks"]["T1"]["status"], "FAILED")
+            self.assertEqual(s1["tasks"]["T2"]["status"], "BLOCKED")
+            self.assertEqual(s1["tasks"]["T3"]["status"], "BLOCKED")
+
+            # 2) Verify `unblock_downstream_tasks` clears transitive BLOCKED after manual mark-done
+            s_manual = orch_dag.load_or_init_state(root, dag, reset=False)
+            s_manual["tasks"]["T1"]["status"] = "DONE"
+            unblocked = orch_dag.unblock_downstream_tasks(dag, s_manual)
+            self.assertEqual(unblocked, ["T2", "T3"])
+            self.assertEqual(s_manual["tasks"]["T2"]["status"], "PENDING")
+            self.assertEqual(s_manual["tasks"]["T3"]["status"], "PENDING")
+
+            # 3) Real retry flow from FAILED/BLOCKED state: resume retries T1 and unblocks T2/T3
+            s2 = orch_dag.execute_dag(
+                repo_root=root, dag=dag, cfg=cfg, task_runner=flaky_runner, auto_merge=False, resume=True
+            )
+            self.assertEqual(s2["tasks"]["T1"]["status"], "AWAITING_REVIEW")
+            self.assertEqual(s2["tasks"]["T2"]["status"], "PENDING")
+            self.assertEqual(s2["tasks"]["T3"]["status"], "PENDING")
+
+            # Approve T1 -> resume runs T2 -> approve T2 -> resume runs T3
+            s2["tasks"]["T1"]["status"] = "DONE"
+            orch_dag.save_state(root, s2)
+            s3 = orch_dag.execute_dag(
+                repo_root=root, dag=dag, cfg=cfg, task_runner=flaky_runner, auto_merge=False, resume=True
+            )
+            self.assertEqual(s3["tasks"]["T2"]["status"], "AWAITING_REVIEW")
+
+            s3["tasks"]["T2"]["status"] = "DONE"
+            orch_dag.save_state(root, s3)
+            s4 = orch_dag.execute_dag(
+                repo_root=root, dag=dag, cfg=cfg, task_runner=flaky_runner, auto_merge=False, resume=True
+            )
+            self.assertEqual(s4["tasks"]["T3"]["status"], "AWAITING_REVIEW")
+            self.assertEqual(attempts, {"T1": 2, "T2": 1, "T3": 1})
+
+            # 4) Verify CLI `cmd_dag` returns exit code 1 whenever any task remains BLOCKED (even with 0 FAILED)
+            parser = codex_orch.build_parser()
+            args = parser.parse_args(["dag", "--repo", str(root), "run", str(dag_toml), "--resume"])
+            orig_exec = orch_dag.execute_dag
+            try:
+                orch_dag.execute_dag = lambda **_kw: {
+                    "dag_name": "recovery",
+                    "tasks": {
+                        "T1": {"status": "DONE"},
+                        "T2": {"status": "BLOCKED"},
+                        "T3": {"status": "BLOCKED"},
+                    },
+                }
+                rc = codex_orch.cmd_dag(args)
+                self.assertEqual(rc, 1)
+            finally:
+                orch_dag.execute_dag = orig_exec
+
     def test_escalation_preflight_quota_guard_and_report(self) -> None:
         self.assertEqual(
             codex_orch.next_escalation_step("simple", "gpt-6.2-sol", "xhigh"),

@@ -1068,8 +1068,15 @@ def cmd_dag(args: argparse.Namespace) -> int:
                 print(f"Error: {exc}", file=sys.stderr)
                 return 1
         entry["status"] = "DONE"
+        unblocked = orch_dag.unblock_downstream_tasks(dag, state)
         orch_dag.save_state(repo_root, state)
-        print(json.dumps({"task": args.task, **entry}, indent=2, ensure_ascii=False))
+        print(
+            json.dumps(
+                {"task": args.task, **entry, "unblocked_tasks": unblocked},
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
         return 0
 
     if args.dag_action == "run":
@@ -1129,8 +1136,10 @@ def cmd_dag(args: argparse.Namespace) -> int:
             resume=args.resume,
         )
         print(orch_dag.format_dag_plan_markdown(dag, state=final_state))
-        failed = any(t.get("status") == "FAILED" for t in final_state["tasks"].values())
-        return 1 if failed else 0
+        has_failure_or_blocked = any(
+            t.get("status") in ("FAILED", "BLOCKED") for t in final_state["tasks"].values()
+        )
+        return 1 if has_failure_or_blocked else 0
 
     return 1
 

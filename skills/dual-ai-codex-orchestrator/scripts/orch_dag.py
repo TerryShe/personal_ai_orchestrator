@@ -184,6 +184,27 @@ def format_dag_mermaid(dag: dict[str, Any], state: dict[str, Any] | None = None)
     return "\n".join(lines)
 
 
+def unblock_downstream_tasks(dag: dict[str, Any], state: dict[str, Any]) -> list[str]:
+    """Reset `BLOCKED` tasks back to `PENDING` when none of their dependencies remain `FAILED`/`BLOCKED`."""
+    waves = compute_waves(dag)
+    tasks_state = state.setdefault("tasks", {})
+    unblocked: list[str] = []
+    for wave in waves:
+        for task in wave:
+            tid = task["id"]
+            entry = tasks_state.get(tid)
+            if not isinstance(entry, dict) or entry.get("status") != "BLOCKED":
+                continue
+            dep_statuses = [
+                (tasks_state.get(dep) or {}).get("status", "PENDING")
+                for dep in task["depends_on"]
+            ]
+            if not any(ds in ("FAILED", "BLOCKED") for ds in dep_statuses):
+                entry["status"] = "PENDING"
+                unblocked.append(tid)
+    return unblocked
+
+
 def execute_dag(
     *,
     repo_root: Path,
@@ -198,27 +219,27 @@ def execute_dag(
 
     - In default review-gated mode (`auto_merge=False`): tasks with no upstream blockers run in
       parallel worktrees, verify gates, and transition to `AWAITING_REVIEW` (or `DONE` if no
-      downstream tasks depend on them); downstream waves stay `WAITING_MERGE` until approved
+      downstream tasks depend on them); downstream waves stay `PENDING` until approved
       and marked `DONE` via `codex-orch dag mark-done`.
     - In `--auto-merge` mode (`auto_merge=True`): passed tasks are merged `--no-ff` under a git
       lock into `base_ref`, marking them `DONE` and immediately unlocking downstream waves.
     """
-    compute_waves(dag)
+    waves = compute_waves(dag)
+    ordered_tasks = [task for wave in waves for task in wave]
     state = load_or_init_state(repo_root, dag, reset=not resume)
     workers = max(1, max_parallel or dag["max_parallel"])
     do_merge = dag["auto_merge"] if auto_merge is None else auto_merge
     base_ref = dag["base_ref"]
 
-    tasks_by_id = {t["id"]: t for t in dag["tasks"]}
     has_children = {
         t["id"]: any(t["id"] in other["depends_on"] for other in dag["tasks"])
         for t in dag["tasks"]
     }
 
-    # On resume, reset FAILED/RUNNING tasks back to PENDING so they can retry cleanly
+    # On resume, reset FAILED/RUNNING/BLOCKED tasks back to PENDING so retries can unblock downstream
     if resume:
         for tid, info in state["tasks"].items():
-            if info.get("status") in ("FAILED", "RUNNING"):
+            if info.get("status") in ("FAILED", "RUNNING", "BLOCKED"):
                 state["tasks"][tid]["status"] = "PENDING"
         save_state(repo_root, state)
 
@@ -254,8 +275,9 @@ def execute_dag(
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         while True:
-            # Schedule all ready tasks whose dependencies are DONE
-            for tid, task in tasks_by_id.items():
+            # Schedule ready tasks & propagate BLOCKED in topological wave order
+            for task in ordered_tasks:
+                tid = task["id"]
                 st = state["tasks"][tid]["status"]
                 if st != "PENDING":
                     continue
