@@ -7,6 +7,14 @@
 profile = "engineering"
 auto_route = true
 
+[paths]
+# Single Git-tracked folder for all AI orchestration records (keeps project `docs/` clean).
+# `tasks_dir` and `council_dir` automatically inherit `<docs_dir>/tasks` & `<docs_dir>/council`
+# unless explicitly overridden below.
+docs_dir = "docs/ai-orchestration"
+# tasks_dir = ""
+# council_dir = ""
+
 [defaults]
 sandbox = "workspace-write"
 timeout = 900

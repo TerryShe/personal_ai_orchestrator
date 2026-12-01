@@ -10,5 +10,7 @@ This repository uses the lightweight **`research`** profile with 3 auto-routed w
    - Skip heavy software-engineering boilerplate (backlog/task-sheet ceremonies) during early falsification.
    - Enforce **Scientific Integrity Review** on every `git diff`: zero data/label leakage, unmodified evaluation harness (anti-reward-hacking), fixed seeds & logged hyperparameters, and plot/table fidelity against raw logs.
 
+- **Unified Records Location**: Store all Git-tracked AI orchestration records (Council minutes, idea pitches, and decision records) strictly under `docs/ai-orchestration/council/`; raw traces live in git-ignored `.agent_runs/`.
+
 Users can override any mode or provider role at any time in plain language.
 <!-- dual-ai-codex-orchestrator:end -->

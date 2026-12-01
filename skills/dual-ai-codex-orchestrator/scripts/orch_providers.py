@@ -62,11 +62,13 @@ def format_providers_markdown(
     cfg: dict[str, Any], providers: list[dict[str, Any]]
 ) -> str:
     proj = cfg.get("project") or {}
+    paths = cfg.get("paths") or {}
     roles = cfg.get("roles") or {}
+    docs_root = str(paths.get("docs_dir") or "docs/ai-orchestration")
     lines = [
         (
             f"### Orchestrator Profile: `{proj.get('profile', 'engineering')}` "
-            f"(auto_route: `{bool(proj.get('auto_route', True))}`)"
+            f"(auto_route: `{bool(proj.get('auto_route', True))}`, docs: `{docs_root}`)"
         ),
         "",
         "| Provider | Installed | Enabled | Default Model / Effort | Version |",

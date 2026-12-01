@@ -45,11 +45,24 @@ class CodexOrchTests(unittest.TestCase):
             self.assertIn(".gitignore", first["created"])
             self.assertIn("GEMINI.md", first["created"])
             self.assertIn("codex-orch.toml", first["created"])
-            self.assertIn("docs/tasks/TEMPLATE.md", first["created"])
+            self.assertEqual(first["docs_dir"], "docs/ai-orchestration")
+            self.assertIn("docs/ai-orchestration/tasks/TEMPLATE.md", first["created"])
+            self.assertIn("docs/ai-orchestration/BACKLOG.md", first["created"])
+            self.assertIn("docs/ai-orchestration/REVIEW_LOG.md", first["created"])
+            # Must NOT pollute project top-level `docs/` or create redundant ORCHESTRATION.md
+            self.assertFalse((root / "docs" / "BACKLOG.md").exists())
+            self.assertFalse((root / "docs" / "ai-orchestration" / "ORCHESTRATION.md").exists())
             gi = (root / ".gitignore").read_text(encoding="utf-8")
             self.assertIn(".agent_runs/", gi)
             self.assertIn(".worktrees/", gi)
             self.assertIn("codex-orch.local.toml", gi)
+
+            # `new-task` defaults cleanly to `docs/ai-orchestration/tasks/`
+            sheet = codex_orch.create_task_sheet(
+                ticket="T1", title="auth-api", milestone="M1", branch="feat/t1-auth-api", repo_root=root
+            )
+            self.assertEqual(sheet, root / "docs" / "ai-orchestration" / "tasks" / "T1-auth-api.md")
+            self.assertTrue(sheet.is_file())
 
             second = codex_orch.init_repo(root)
             self.assertEqual(second["created"], [])
@@ -423,21 +436,33 @@ class CodexOrchTests(unittest.TestCase):
             res_root.mkdir()
             r = codex_orch.init_repo(res_root, profile="research")
             self.assertEqual(r["profile"], "research")
-            self.assertIn("docs/research/IDEA_TEMPLATE.md", r["created"])
+            self.assertIn("docs/ai-orchestration/council/IDEA_TEMPLATE.md", r["created"])
             # Lightweight research profile must NOT create heavy software-engineering boilerplate
-            self.assertNotIn("docs/BACKLOG.md", r["created"])
-            self.assertNotIn("docs/tasks/TEMPLATE.md", r["created"])
+            self.assertNotIn("docs/ai-orchestration/BACKLOG.md", r["created"])
+            self.assertNotIn("docs/ai-orchestration/tasks/TEMPLATE.md", r["created"])
             cfg = orch_config.load_project_config(res_root)
             self.assertEqual(orch_config.get_project_profile(cfg), "research")
             self.assertIn("Project Profile: `research`", (res_root / "GEMINI.md").read_text(encoding="utf-8"))
 
             hyb_root = Path(tmp) / "hybrid_proj"
             hyb_root.mkdir()
-            h = codex_orch.init_repo(hyb_root, profile="hybrid")
+            h = codex_orch.init_repo(hyb_root, profile="hybrid", docs_dir="docs/custom-orch")
             self.assertEqual(h["profile"], "hybrid")
-            self.assertIn("docs/research/IDEA_TEMPLATE.md", h["created"])
-            self.assertIn("docs/BACKLOG.md", h["created"])
-            self.assertIn("Project Profile: `hybrid`", (hyb_root / "GEMINI.md").read_text(encoding="utf-8"))
+            self.assertEqual(h["docs_dir"], "docs/custom-orch")
+            self.assertIn("docs/custom-orch/council/IDEA_TEMPLATE.md", h["created"])
+            self.assertIn("docs/custom-orch/BACKLOG.md", h["created"])
+            self.assertIn("docs/custom-orch", (hyb_root / "GEMINI.md").read_text(encoding="utf-8"))
+            hyb_cfg = orch_config.load_project_config(hyb_root)
+            paths = orch_config.get_docs_paths(hyb_root, hyb_cfg)
+            self.assertEqual(paths["tasks_dir"], hyb_root / "docs" / "custom-orch" / "tasks")
+            self.assertEqual(paths["council_dir"], hyb_root / "docs" / "custom-orch" / "council")
+            # Default council report path uses custom council_dir & avoids same-day collision
+            p1 = orch_council.default_council_report_path(hyb_root, hyb_cfg, "my-topic")
+            self.assertEqual(p1.parent, paths["council_dir"])
+            p1.parent.mkdir(parents=True, exist_ok=True)
+            p1.write_text("first\n", encoding="utf-8")
+            p2 = orch_council.default_council_report_path(hyb_root, hyb_cfg, "my-topic")
+            self.assertTrue(p2.name.endswith("-my-topic-2.md"))
 
     def test_provider_adapter_commands_and_claude_reserved_protocol(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

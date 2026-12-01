@@ -14,14 +14,14 @@ quota_guard = true
 id = "T1"
 title = "freeze-api-contract"
 tier = "simple"
-prompt_file = "docs/prompts/T1.md"
+prompt_file = "docs/ai-orchestration/tasks/prompts/T1.md"
 depends_on = []
 
 [[tasks]]
 id = "T2"
 title = "backend-implementation"
 tier = "medium"
-prompt_file = "docs/prompts/T2.md"
+prompt_file = "docs/ai-orchestration/tasks/prompts/T2.md"
 depends_on = ["T1"]
 gates = ["lint", "test"]
 
@@ -29,7 +29,7 @@ gates = ["lint", "test"]
 id = "T3"
 title = "client-implementation"
 tier = "medium"
-prompt_file = "docs/prompts/T3.md"
+prompt_file = "docs/ai-orchestration/tasks/prompts/T3.md"
 depends_on = ["T1"]
 # Optional visual feedback images passed to `codex exec -i`:
 images = []
@@ -40,5 +40,5 @@ id = "T4"
 title = "e2e-integration"
 tier = "hard"
 effort = "xhigh"
-prompt_file = "docs/prompts/T4.md"
+prompt_file = "docs/ai-orchestration/tasks/prompts/T4.md"
 depends_on = ["T2", "T3"]

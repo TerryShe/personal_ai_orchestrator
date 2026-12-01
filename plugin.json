@@ -1,7 +1,7 @@
 {
   "name": "dual-ai-codex-orchestrator",
   "displayName": "Dual-AI Codex Orchestrator",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Adaptive multi-AI engineering, research & decision orchestration plugin (Antigravity + local Codex CLI + pre-wired Claude CLI adapter) featuring 3 project profiles (engineering/research/hybrid), general-purpose AI Council (research/architecture/decision/debug) with Co-STORM mid-debate human steering, Steelman/Premortem guardrails, auto early-stopping, Minority Reports & human-readable minutes, Git worktree isolation, 0-token TOML gates, checkpoints, screenshot feedback (--image), and parallel Task DAG execution.",
   "suggestedPrompts": [
     "Initialize orchestration in this repository (engineering, research, or hybrid profile)",

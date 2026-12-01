@@ -91,7 +91,26 @@ codex-orch init --profile research
 codex-orch init --profile hybrid
 ```
 
-这一步会在项目里生成 `GEMINI.md`（让 Antigravity 在所有新会话里自动记住这套规则）和 `codex-orch.toml`（项目配置），并自动把临时记录与本机覆盖文件加入 `.gitignore`。
+这一步会在项目里生成 `GEMINI.md`（让 Antigravity 在所有新会话里自动记住这套规则）和 `codex-orch.toml`（项目配置），把所有需要入库的 AI 协作记录统一收口在 **`docs/ai-orchestration/`** 下，同时自动把机器运行态（`.agent_runs/`、`.worktrees/`、`codex-orch.local.toml`）加入 `.gitignore`。
+
+<details>
+<summary><strong>查看项目内统一文档存放规范（零污染你的业务 docs/）</strong></summary>
+
+```text
+<你的项目>/
+├── GEMINI.md                        # Antigravity 规则入口
+├── codex-orch.toml                  # 共享项目配置（可通过 [paths].docs_dir 自定义路径）
+├── docs/
+│   └── ai-orchestration/            # 【唯一入库目录】所有 AI 编排协作记录集中于此
+│       ├── council/                 #   所有 Council 会议纪要与拍板/ADR（自动按日期归档）
+│       ├── tasks/                   #   任务单、DAG 定义与 Prompt（engineering / hybrid）
+│       ├── BACKLOG.md               #   （仅 engineering / hybrid）
+│       └── REVIEW_LOG.md            #   （仅 engineering / hybrid）
+├── .agent_runs/                     # [git-ignored] 纯机器原始日志与断点 state.json
+└── .worktrees/                      # [git-ignored] 隔离的临时 Git worktree
+```
+
+</details>
 
 ### 第 3 步：直接开始用自然语言工作
 
@@ -192,15 +211,15 @@ codex-orch providers
 codex-orch quota
 codex-orch report
 
-# 通用 AI Council（mode 支持 research | architecture | decision | debug；--north-star 锁死目标防跑偏）
+# 通用 AI Council（默认自动归档到 docs/ai-orchestration/council/<YYYYMMDD>-<topic>.md；传 --no-save 仅留本地临时日志）
 codex-orch council --topic storage-tradeoff \
   --mode architecture \
   --north-star "单机零运维持久化，读延迟 < 10ms，无需外部数据库服务" \
   --pitch-file pitch.md --evidence-file evidence.md \
   --critics codex:architect,codex:premortem \
-  --pause-after-r1 --save-to docs/council/storage-tradeoff-minutes.md
+  --pause-after-r1
 
-# 看完 Round 1 纪要后中途插话纠偏，再进入 Round 2 乱序匿名交叉质询
+# 看完 Round 1 纪要后中途插话纠偏，再进入 Round 2 乱序匿名交叉质询（自动原地更新同一份归档纪要）
 codex-orch council --continue-session latest \
   --steer "不要讨论多机分片，聚焦崩溃恢复和单机读延迟"
 
@@ -211,7 +230,7 @@ codex-orch council --topic sparse-routing \
   --pitch-file pitch.md --evidence-file evidence.md \
   --critics claude:reviewer2,codex:theory_critic --rounds 2
 
-# 单任务隔离开发 + 0-Token 门禁 + 回滚点 + 配额护栏 + 可选截图
+# 单任务隔离开发（任务单自动生成在 docs/ai-orchestration/tasks/）+ 0-Token 门禁 + 回滚点 + 配额护栏 + 可选截图
 codex-orch new-task --ticket T1 --title "auth-api" --milestone M1
 codex-orch run --ticket T1 --tier medium --worktree --verify --checkpoint --quota-guard \
   --image docs/ui.png --prompt-file spec.md
@@ -224,11 +243,11 @@ codex-orch worktree list
 codex-orch worktree remove --ticket T1 --delete-branch
 
 # Task DAG 校验、导出 Mermaid 图与分波执行
-codex-orch dag validate docs/dag.toml
-codex-orch dag plan docs/dag.toml --format mermaid
-codex-orch dag run docs/dag.toml --max-parallel 2
-codex-orch dag mark-done docs/dag.toml --task T1 --merge
-codex-orch dag run docs/dag.toml --resume
+codex-orch dag validate docs/ai-orchestration/tasks/dag.toml
+codex-orch dag plan docs/ai-orchestration/tasks/dag.toml --format mermaid
+codex-orch dag run docs/ai-orchestration/tasks/dag.toml --max-parallel 2
+codex-orch dag mark-done docs/ai-orchestration/tasks/dag.toml --task T1 --merge
+codex-orch dag run docs/ai-orchestration/tasks/dag.toml --resume
 ```
 
 </details>
@@ -240,6 +259,9 @@ codex-orch dag run docs/dag.toml --resume
 [project]
 profile = "engineering"   # engineering | research | hybrid
 auto_route = true
+
+[paths]
+docs_dir = "docs/ai-orchestration"   # 所有入库 AI 协作记录的唯一目录，可按项目自定义
 
 [worktree]
 dir = ".worktrees"

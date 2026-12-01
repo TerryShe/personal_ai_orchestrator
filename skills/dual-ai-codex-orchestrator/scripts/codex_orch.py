@@ -1407,10 +1407,18 @@ def slugify(text: str) -> str:
     return slug or "task"
 
 
-def _load_task_template(repo_root: Path) -> str:
-    repo_template = repo_root / "docs" / "tasks" / "TEMPLATE.md"
-    if repo_template.is_file():
-        return repo_template.read_text(encoding="utf-8")
+def _load_task_template(repo_root: Path, tasks_dir: Path | None = None) -> str:
+    candidates: list[Path] = []
+    if tasks_dir is not None:
+        candidates.append(tasks_dir / "TEMPLATE.md")
+    cfg = orch_config.load_project_config(repo_root)
+    candidates.append(orch_config.get_docs_paths(repo_root, cfg)["tasks_dir"] / "TEMPLATE.md")
+    # Legacy fallback for repositories initialized before v1.6.0
+    candidates.append(repo_root / "docs" / "tasks" / "TEMPLATE.md")
+
+    for repo_template in candidates:
+        if repo_template.is_file():
+            return repo_template.read_text(encoding="utf-8")
     bundled = RESOURCES_DIR / "TASK_TEMPLATE.md"
     if bundled.is_file():
         return bundled.read_text(encoding="utf-8")
@@ -1434,7 +1442,11 @@ def create_task_sheet(
     force: bool = False,
 ) -> Path:
     root = repo_root or resolve_repo_root()
-    target_dir = tasks_dir or (root / "docs" / "tasks")
+    if tasks_dir is not None:
+        target_dir = tasks_dir
+    else:
+        cfg = orch_config.load_project_config(root)
+        target_dir = orch_config.get_docs_paths(root, cfg)["tasks_dir"]
     target_dir.mkdir(parents=True, exist_ok=True)
 
     filename = f"{ticket}-{slugify(title)}.md"
@@ -1442,7 +1454,7 @@ def create_task_sheet(
     if path.exists() and not force:
         raise FileExistsError(f"Task sheet already exists: {path}")
 
-    template = _load_task_template(root)
+    template = _load_task_template(root, tasks_dir=target_dir)
     replacements = {
         "{{TICKET}}": ticket,
         "{{TITLE}}": title,
@@ -1469,7 +1481,10 @@ def create_task_sheet(
 
 
 def _apply_gemini_rule(
-    repo_root: Path, force: bool, profile: str = "engineering"
+    repo_root: Path,
+    force: bool,
+    profile: str = "engineering",
+    docs_dir: str = orch_config.DEFAULT_DOCS_DIR,
 ) -> tuple[list[str], list[str], list[str]]:
     created: list[str] = []
     updated: list[str] = []
@@ -1483,6 +1498,8 @@ def _apply_gemini_rule(
     if not template_path.is_file():
         template_path = RESOURCES_DIR / "GEMINI_RULE_TEMPLATE.md"
     rule_block = template_path.read_text(encoding="utf-8").strip()
+    if docs_dir and docs_dir != orch_config.DEFAULT_DOCS_DIR:
+        rule_block = rule_block.replace(orch_config.DEFAULT_DOCS_DIR, docs_dir)
     dest = repo_root / "GEMINI.md"
     if not dest.exists():
         dest.write_text(f"# Project Agent Rules\n\n{rule_block}\n", encoding="utf-8")
@@ -1515,6 +1532,7 @@ def init_repo(
     force: bool = False,
     enable_default_rule: bool = True,
     profile: str = "engineering",
+    docs_dir: str | None = None,
 ) -> dict[str, Any]:
     if profile not in orch_config.VALID_PROFILES:
         raise ValueError(
@@ -1548,8 +1566,15 @@ def init_repo(
         )
         created.append(".gitignore")
 
+    existing_cfg = orch_config.load_project_config(repo_root)
+    eff_docs_dir = (
+        docs_dir.strip().rstrip("/")
+        if (docs_dir and docs_dir.strip())
+        else str((existing_cfg.get("paths") or {}).get("docs_dir") or orch_config.DEFAULT_DOCS_DIR).strip().rstrip("/")
+    ) or orch_config.DEFAULT_DOCS_DIR
+
     if enable_default_rule:
-        c, u, s = _apply_gemini_rule(repo_root, force=force, profile=profile)
+        c, u, s = _apply_gemini_rule(repo_root, force=force, profile=profile, docs_dir=eff_docs_dir)
         created.extend(c)
         updated.extend(u)
         skipped.extend(s)
@@ -1560,6 +1585,11 @@ def init_repo(
     else:
         cfg_text = (RESOURCES_DIR / "CONFIG_TEMPLATE.toml").read_text(encoding="utf-8")
         cfg_text = cfg_text.replace('profile = "engineering"', f'profile = "{profile}"', 1)
+        cfg_text = cfg_text.replace(
+            f'docs_dir = "{orch_config.DEFAULT_DOCS_DIR}"',
+            f'docs_dir = "{eff_docs_dir}"',
+            1,
+        )
         cfg_dest.write_text(cfg_text, encoding="utf-8")
         created.append("codex-orch.toml")
 
@@ -1567,14 +1597,13 @@ def init_repo(
     if profile in ("engineering", "hybrid"):
         file_map.update(
             {
-                "docs/tasks/TEMPLATE.md": RESOURCES_DIR / "TASK_TEMPLATE.md",
-                "docs/ORCHESTRATION.md": RESOURCES_DIR / "ORCHESTRATION_TEMPLATE.md",
-                "docs/BACKLOG.md": RESOURCES_DIR / "BACKLOG_TEMPLATE.md",
-                "docs/REVIEW_LOG.md": RESOURCES_DIR / "REVIEW_LOG_TEMPLATE.md",
+                f"{eff_docs_dir}/tasks/TEMPLATE.md": RESOURCES_DIR / "TASK_TEMPLATE.md",
+                f"{eff_docs_dir}/BACKLOG.md": RESOURCES_DIR / "BACKLOG_TEMPLATE.md",
+                f"{eff_docs_dir}/REVIEW_LOG.md": RESOURCES_DIR / "REVIEW_LOG_TEMPLATE.md",
             }
         )
     if profile in ("research", "hybrid"):
-        file_map["docs/research/IDEA_TEMPLATE.md"] = RESOURCES_DIR / "IDEA_TEMPLATE.md"
+        file_map[f"{eff_docs_dir}/council/IDEA_TEMPLATE.md"] = RESOURCES_DIR / "IDEA_TEMPLATE.md"
 
     for rel_dest, src in file_map.items():
         dest = repo_root / rel_dest
@@ -1588,6 +1617,7 @@ def init_repo(
     return {
         "repo_root": str(repo_root),
         "profile": profile,
+        "docs_dir": eff_docs_dir,
         "created": created,
         "updated": updated,
         "skipped": skipped,
@@ -1601,6 +1631,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         force=args.force,
         enable_default_rule=not args.no_default_rule,
         profile=args.profile,
+        docs_dir=args.docs_dir,
     )
     print(json.dumps(result, indent=2, ensure_ascii=False))
     return 0
@@ -1610,6 +1641,7 @@ def cmd_providers(args: argparse.Namespace) -> int:
     repo_root = resolve_repo_root(args.repo)
     cfg = orch_config.load_project_config(repo_root)
     providers = orch_providers.detect_providers(cfg)
+    docs_paths = orch_config.get_docs_paths(repo_root, cfg)
     if args.format == "json":
         print(
             json.dumps(
@@ -1617,6 +1649,7 @@ def cmd_providers(args: argparse.Namespace) -> int:
                     "repo_root": str(repo_root),
                     "profile": orch_config.get_project_profile(cfg),
                     "auto_route": bool((cfg.get("project") or {}).get("auto_route", True)),
+                    "paths": {k: str(v) for k, v in docs_paths.items()},
                     "roles": cfg.get("roles") or {},
                     "providers": providers,
                 },
@@ -1705,12 +1738,24 @@ def cmd_council(args: argparse.Namespace) -> int:
     north_star = str(args.north_star or "").strip()
     early_stop = not args.no_early_stop
 
+    if save_to is None and not args.no_save:
+        save_to = orch_council.default_council_report_path(repo_root, cfg, args.topic)
+
+    save_to_display: str | None = None
+    if save_to is not None:
+        resolved_save = save_to if save_to.is_absolute() else (repo_root / save_to)
+        try:
+            save_to_display = str(resolved_save.relative_to(repo_root))
+        except ValueError:
+            save_to_display = str(resolved_save)
+
     if args.dry_run:
         preview = {
             "dry_run": True,
             "topic": args.topic,
             "mode": mode,
             "north_star": north_star or None,
+            "save_to": save_to_display,
             "rounds": capped_rounds,
             "pause_after_r1": bool(args.pause_after_r1),
             "early_stop": early_stop,
@@ -1871,7 +1916,7 @@ def _add_exec_common_args(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codex-orch",
-        description="Global orchestrator CLI (v1.5.0) for adaptive multi-AI engineering, research & decision workflows.",
+        description="Global orchestrator CLI (v1.6.0) for adaptive multi-AI engineering, research & decision workflows.",
     )
     sub = parser.add_subparsers(dest="mode", required=True)
 
@@ -1884,6 +1929,10 @@ def build_parser() -> argparse.ArgumentParser:
         default="engineering",
         choices=orch_config.VALID_PROFILES,
         help="Project workflow profile: engineering (default), research (lightweight), or hybrid",
+    )
+    p_init.add_argument(
+        "--docs-dir",
+        help=f"Unified directory for Git-tracked AI orchestration docs (default: {orch_config.DEFAULT_DOCS_DIR})",
     )
     p_init.add_argument("--force", action="store_true", help="Overwrite existing governance docs")
     p_init.add_argument(
@@ -1965,7 +2014,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show provider/role labels during Round 2 cross-examination (default: anonymized Peer A/B)",
     )
     p_cn.add_argument("--timeout", type=int, help="Per-critic call timeout in seconds (default: 300)")
-    p_cn.add_argument("--save-to", help="Optional path to also write the Markdown Decision Card")
+    p_cn.add_argument(
+        "--save-to",
+        help="Custom path to write the Markdown Council Minutes (defaults to `<council_dir>/<YYYYMMDD>-<topic>.md`)",
+    )
+    p_cn.add_argument(
+        "--no-save",
+        action="store_true",
+        help="Keep Council Minutes only in git-ignored `.agent_runs/_council/` without writing to `<council_dir>`",
+    )
     p_cn.add_argument("--repo", help="Target repository root")
     p_cn.add_argument("--dry-run", action="store_true", help="Preview council panel without calling models")
     p_cn.add_argument("--format", default="markdown", choices=["markdown", "json"])
@@ -2078,7 +2135,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("--repo", help="Target repository root")
     p_report.add_argument("--runs-dir", help="Override .agent_runs directory")
 
-    p_new = sub.add_parser("new-task", help="Scaffold a per-task sheet under docs/tasks/")
+    p_new = sub.add_parser(
+        "new-task",
+        help=f"Scaffold a per-task sheet under `<tasks_dir>` (default: {orch_config.DEFAULT_DOCS_DIR}/tasks/)",
+    )
     p_new.add_argument("--ticket", required=True)
     p_new.add_argument("--title", required=True)
     p_new.add_argument("--milestone", default="M1")

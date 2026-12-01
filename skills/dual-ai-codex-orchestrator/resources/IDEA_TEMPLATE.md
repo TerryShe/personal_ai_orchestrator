@@ -2,7 +2,7 @@
 
 - **Date**: `YYYY-MM-DD`
 - **Status**: `DRAFT` | `VETTED (GO)` | `PIVOT` | `KILL`
-- **Council Report**: `docs/research/<slug>-vet.md`
+- **Council Report**: `docs/ai-orchestration/council/<YYYYMMDD>-<slug>.md`
 
 ## 1. Core Claim / Hypothesis
 > What specific, falsifiable claim are we testing? (2–4 sentences)

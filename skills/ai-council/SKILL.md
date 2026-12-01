@@ -10,7 +10,7 @@ description: >-
   human-readable council minutes with drift checking, a contention matrix, and minority reports.
 ---
 
-# AI Council & Human-Readable Minutes (`v1.5.0`)
+# AI Council & Human-Readable Minutes (`v1.6.0`)
 
 Use **Council Mode** whenever a choice has **high uncertainty + high rework cost**—research ideas, architecture bets, product/strategy decisions, or stubborn root-cause debugging.
 
@@ -46,28 +46,29 @@ Council runs are strictly **read-only**, enforce **Steelman-first** (2–3 sente
 ```bash
 codex-orch providers
 
-# Fast 1-round blind critique or 2-round auto-early-stop panel:
+# Fast 1-round blind critique or 2-round auto-early-stop panel
+# (automatically archives human-readable minutes to `docs/ai-orchestration/council/<YYYYMMDD>-<topic>.md`!):
 codex-orch council --topic sparse-routing --mode research \
   --north-star "Cut decode KV memory >=40% at <0.1 PPL cost without retraining." \
   --pitch-file pitch.md --evidence-file evidence.md \
   --critics codex:reviewer2,codex:premortem \
-  --rounds 2 --save-to docs/council/sparse-routing-minutes.md
+  --rounds 2
 
 # Co-STORM style Human-in-the-Loop mid-debate steering (pause after R1 -> human steers -> R2):
 codex-orch council --topic storage-engine --mode architecture \
   --north-star "Single-node local durability with zero external DB ops." \
   --pitch-file pitch.md --evidence-file evidence.md \
   --critics codex:architect,codex:premortem \
-  --pause-after-r1 --save-to docs/council/storage-engine-minutes.md
+  --pause-after-r1
 
-# After human reads the R1 brief and gives a course-correction:
+# After human reads the R1 brief and gives a course-correction (updates the same archived minutes in-place!):
 codex-orch council --continue-session latest \
   --steer "Ignore multi-node sharding; focus strictly on crash recovery and read latency < 10ms."
 ```
 
 ## Step 3: Mandatory Chair Synthesis — Human-Readable Council Minutes
 
-`codex-orch council` writes a structured skeleton + Mermaid overview + folded verbatim transcripts (`<details>`) to `.agent_runs/_council/<session>/council_minutes.md` (and `--save-to`).
+`codex-orch council` automatically writes a structured skeleton + Mermaid overview + folded verbatim transcripts (`<details>`) to **`docs/ai-orchestration/council/<YYYYMMDD>-<topic>.md`** (configurable via `codex-orch.toml` `[paths]`; pass `--no-save` for throwaway scratch runs only stored in `.agent_runs/_council/`).
 
 **CRITICAL CHAIR RULE**: Never dump raw critic output or a vague 1-line summary! As **Chair**, Antigravity MUST read every critic's response, fill in the Chair sections of `council_minutes.md`, and present a clear, scannable **Human-Readable Council Minutes** brief covering:
 
@@ -88,5 +89,5 @@ codex-orch council --continue-session latest \
 
 ## Step 4: Clean Handoff After Human Approval
 
-- If human decides **`GO`** (or approves a **`PIVOT`**): record the final decision + Revisit Triggers in the saved `council_minutes.md` (or `docs/decisions/ADR-*.md`) and hand off cleanly to `Build` mode (`dual-ai-codex-orchestrator` skill).
-- If human decides **`KILL`** or **`NEED_INFO`**: keep the saved minutes as an institutional decision record and stop without wasting build cycles.
+- If human decides **`GO`** (or approves a **`PIVOT`**): record the final decision + Revisit Triggers directly in the archived minutes under `docs/ai-orchestration/council/<YYYYMMDD>-<topic>.md` and hand off cleanly to `Build` mode (`dual-ai-codex-orchestrator` skill).
+- If human decides **`KILL`** or **`NEED_INFO`**: keep the saved minutes under `docs/ai-orchestration/council/` as an institutional decision record and stop without wasting build cycles.

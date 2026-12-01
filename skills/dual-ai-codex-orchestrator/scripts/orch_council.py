@@ -31,6 +31,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import orch_config
 import orch_providers
 
 MAX_COUNCIL_ROUNDS = 2
@@ -148,6 +149,22 @@ def _slugify(text: str) -> str:
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def default_council_report_path(repo_root: Path, cfg: dict[str, Any], topic: str) -> Path:
+    """Return a non-colliding default archive path under `<council_dir>/<YYYYMMDD>-<slug>.md`."""
+    council_dir = orch_config.get_docs_paths(repo_root, cfg)["council_dir"]
+    day = datetime.now(UTC).strftime("%Y%m%d")
+    slug = _slugify(topic)
+    base = council_dir / f"{day}-{slug}.md"
+    if not base.exists():
+        return base
+    idx = 2
+    while True:
+        cand = council_dir / f"{day}-{slug}-{idx}.md"
+        if not cand.exists():
+            return cand
+        idx += 1
 
 
 def resolve_council_mode(explicit_mode: str | None, cfg: dict[str, Any]) -> str:

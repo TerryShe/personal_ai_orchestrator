@@ -9,7 +9,7 @@ description: >-
   quota and task cost/duration reports.
 ---
 
-# Dual-AI Codex Orchestrator (`v1.5.0`)
+# Dual-AI Codex Orchestrator (`v1.6.0`)
 
 Use this workflow to manage **Build Mode** software engineering in **any** repository with strict role separation, isolated Git worktrees, declarative 0-token gates, screenshot-in-the-loop UI fixes, parallel Task DAG execution, deterministic complexity routing, and auditable review loops.
 > For pre-coding high-stakes deliberation (**research vetting**, **architecture trade-offs**, **major decisions**, or **stubborn root-cause debugging**), use the sibling **`ai-council`** skill (`codex-orch council`) to generate human-readable **Council Minutes** with Drift Check and Contention Matrix before touching code.
@@ -39,8 +39,8 @@ codex-orch init --profile engineering   # or --profile research / --profile hybr
 This idempotently:
 - Adds `.agent_runs/`, `.worktrees/`, and `codex-orch.local.toml` to `.gitignore`.
 - Creates/updates project-root **`GEMINI.md`** (always-on rule for Antigravity across all future sessions, leaving `AGENTS.md` conflict-free for Codex).
-- Creates `codex-orch.toml` (shared project `setup` hooks, `[gates]`, `[env]`, and `[tiers]`; machine-specific overrides belong in git-ignored `codex-orch.local.toml`).
-- Scaffolds `docs/ORCHESTRATION.md`, `docs/BACKLOG.md`, `docs/REVIEW_LOG.md`, and `docs/tasks/TEMPLATE.md`.
+- Creates `codex-orch.toml` (shared `[paths]` defaulting to `docs/ai-orchestration/`, `setup` hooks, `[gates]`, `[env]`, and `[tiers]`; machine-specific overrides belong in git-ignored `codex-orch.local.toml`).
+- Scaffolds all Git-tracked orchestration records strictly inside **`docs/ai-orchestration/`** (`BACKLOG.md`, `REVIEW_LOG.md`, `tasks/TEMPLATE.md` for `engineering`/`hybrid`; `council/IDEA_TEMPLATE.md` for `research`/`hybrid`) so the project's top-level `docs/` stays clean.
 
 Configure `[worktree].setup` and `[gates]` in `codex-orch.toml` early so every worktree boots ready to test and `codex-orch verify` runs all project gates with **0 LLM tokens**.
 
@@ -68,19 +68,19 @@ Configure `[worktree].setup` and `[gates]` in `codex-orch.toml` early so every w
    - **Visual UI Feedback Loop**: For Android/Web UI bugs, capture a screenshot (e.g. `android screen capture -o ui.png`) and pass `--image ui.png` directly to `run` / `resume` / `escalate` (`codex exec -i`).
 
 ### Path B — Parallel Task Dependency DAG (`codex-orch dag`)
-When a milestone splits into independent workstreams (e.g. contract `T1` -> parallel `T2` backend + `T3` Android -> `T4` E2E), define a TOML DAG (see [DAG_EXAMPLE.toml](./resources/DAG_EXAMPLE.toml)):
+When a milestone splits into independent workstreams (e.g. contract `T1` -> parallel `T2` backend + `T3` Android -> `T4` E2E), define a TOML DAG under `docs/ai-orchestration/tasks/` (see [DAG_EXAMPLE.toml](./resources/DAG_EXAMPLE.toml)):
 ```bash
-codex-orch dag validate docs/dag.toml
-codex-orch dag plan docs/dag.toml --format mermaid
+codex-orch dag validate docs/ai-orchestration/tasks/dag.toml
+codex-orch dag plan docs/ai-orchestration/tasks/dag.toml --format mermaid
 # Default review-gated mode: runs independent tasks in a wave concurrently in isolated worktrees,
 # verifies gates & checkpoints, then pauses at AWAITING_REVIEW before unlocking downstream waves:
-codex-orch dag run docs/dag.toml --max-parallel 2
+codex-orch dag run docs/ai-orchestration/tasks/dag.toml --max-parallel 2
 # After reviewing & approving T1 (merges branch into base_ref and marks DONE):
-codex-orch dag mark-done docs/dag.toml --task T1 --merge
+codex-orch dag mark-done docs/ai-orchestration/tasks/dag.toml --task T1 --merge
 # Resume immediately unlocks Wave 2 (T2 & T3 in parallel worktrees!):
-codex-orch dag run docs/dag.toml --resume
+codex-orch dag run docs/ai-orchestration/tasks/dag.toml --resume
 # Or for high-confidence CI-gated pipelines:
-codex-orch dag run docs/dag.toml --auto-merge
+codex-orch dag run docs/ai-orchestration/tasks/dag.toml --auto-merge
 ```
 
 ## Step 3: 0-Token Gates & Independent Diff Review (Oracle Protection)
@@ -106,4 +106,4 @@ Then inspect `git diff` in `.worktrees/<TICKET>` as an independent senior review
   codex-orch escalate --ticket T1 --verify --checkpoint --quota-guard --prompt-file handoff.md
   ```
 - **Rollback**: If a round regresses a previous working round, reset inside `.worktrees/<TICKET>` to the prior `checkpoint_commit` SHA recorded in `.agent_runs/<TICKET>/run_<NN>/summary.json`.
-- **Approved**: Merge branch `--no-ff` into `main`, remove worktree (`codex-orch worktree remove --ticket T1`), record `codex-orch report --ticket T1` in `docs/tasks/<TICKET>-*.md`, and update `docs/BACKLOG.md` & `docs/REVIEW_LOG.md`.
+- **Approved**: Merge branch `--no-ff` into `main`, remove worktree (`codex-orch worktree remove --ticket T1`), record `codex-orch report --ticket T1` in `docs/ai-orchestration/tasks/<TICKET>-*.md`, and update `docs/ai-orchestration/BACKLOG.md` & `docs/ai-orchestration/REVIEW_LOG.md`.
