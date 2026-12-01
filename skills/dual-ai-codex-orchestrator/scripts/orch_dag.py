@@ -218,8 +218,8 @@ def execute_dag(
     """Execute ready tasks concurrently in isolated git worktrees respecting DAG dependencies.
 
     - In default review-gated mode (`auto_merge=False`): tasks with no upstream blockers run in
-      parallel worktrees, verify gates, and transition to `AWAITING_REVIEW` (or `DONE` if no
-      downstream tasks depend on them); downstream waves stay `PENDING` until approved
+      parallel worktrees, verify gates, and transition to `AWAITING_REVIEW`. Downstream
+      waves stay `PENDING` until approved
       and marked `DONE` via `codex-orch dag mark-done`.
     - In `--auto-merge` mode (`auto_merge=True`): passed tasks are merged `--no-ff` under a git
       lock into `base_ref`, marking them `DONE` and immediately unlocking downstream waves.
@@ -230,11 +230,6 @@ def execute_dag(
     workers = max(1, max_parallel or dag["max_parallel"])
     do_merge = dag["auto_merge"] if auto_merge is None else auto_merge
     base_ref = dag["base_ref"]
-
-    has_children = {
-        t["id"]: any(t["id"] in other["depends_on"] for other in dag["tasks"])
-        for t in dag["tasks"]
-    }
 
     # On resume, reset FAILED/RUNNING/BLOCKED tasks back to PENDING so retries can unblock downstream
     if resume:
@@ -255,18 +250,47 @@ def execute_dag(
                 branch=task.get("branch"),
                 base_ref=base_ref,
             )
-        wt_path = Path(wt["worktree_path"])
+            wt_path = Path(wt["worktree_path"])
+            base = orch_worktree._run_git(repo_root, ["rev-parse", base_ref])
+            required = []
+            for dep in task["depends_on"]:
+                dep_info = state["tasks"].get(dep) or {}
+                merge = dep_info.get("merge")
+                head = dep_info.get("head_commit")
+                if isinstance(merge, dict):
+                    head = merge.get("merged_head") or head or merge.get("commit")
+                elif not (head and orch_worktree.is_ancestor(repo_root, head, base_ref)):
+                    continue
+                if head:
+                    required.append(head)
+            if not wt["created"] and base.returncode == 0:
+                required.append(base.stdout.strip())
+            for sha in dict.fromkeys(required):
+                if not orch_worktree.is_ancestor(wt_path, sha, "HEAD"):
+                    raise RuntimeError(f"Task '{tid}' worktree HEAD is missing prerequisite {sha}.")
+
         run_res = task_runner(task, wt_path)
+        clean, _ = orch_worktree.is_working_tree_clean(wt_path)
+        run_res["head_commit"] = orch_worktree.head_commit(wt_path)
+        run_res["dirty_after"] = not clean
         run_res["worktree_path"] = str(wt_path)
         run_res["branch"] = wt["branch"]
 
         if run_res.get("ok") and do_merge:
+            if not clean:
+                run_res["ok"] = False
+                run_res["error"] = (
+                    f"Refusing to auto-merge task '{tid}': worktree has uncommitted changes "
+                    "(auto_checkpoint disabled or dirty tree)."
+                )
+                return run_res
             with git_lock:
                 merge_info = orch_worktree.merge_branch_into_base(
                     repo_root=repo_root,
                     branch=wt["branch"],
                     base_ref=base_ref,
                     message=f"merge(dag): {tid} {task['title']}",
+                    worktree_path=wt_path,
                 )
             run_res["merge"] = merge_info
         return run_res
@@ -309,10 +333,8 @@ def execute_dag(
                 else:
                     if not res.get("ok"):
                         new_status = "FAILED"
-                    elif do_merge or not has_children[tid]:
-                        new_status = "DONE" if do_merge else "AWAITING_REVIEW"
                     else:
-                        new_status = "AWAITING_REVIEW"
+                        new_status = "DONE" if do_merge else "AWAITING_REVIEW"
                     state["tasks"][tid] = {
                         **res,
                         "status": new_status,

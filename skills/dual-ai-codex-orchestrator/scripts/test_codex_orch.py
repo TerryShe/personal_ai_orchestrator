@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import codex_orch
@@ -769,6 +774,359 @@ class CodexOrchTests(unittest.TestCase):
                 effort="medium",
             )
             self.assertEqual((c_exp[0]["model"], c_exp[0]["effort"]), ("gpt-6.2-astra", "ultra"))
+
+
+class WorktreeInvariantTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        _init_git_repo(self.root)
+        self.cfg = orch_config.load_project_config(self.root)
+        self.cfg["worktree"]["base_ref"] = "main"
+
+    def worktree(self, ticket: str, branch: str | None = None) -> Path:
+        info = orch_worktree.ensure_worktree(self.root, ticket, self.cfg, branch=branch)
+        return Path(info["worktree_path"])
+
+    def dag(self) -> dict:
+        path = self.root / "dag.json"
+        path.write_text(json.dumps({
+            "dag": {"auto_checkpoint": False},
+            "tasks": [{"id": "parent", "branch": "custom-parent"},
+                      {"id": "child", "depends_on": ["parent"]}],
+        }))
+        return orch_dag.load_dag_spec(path)
+
+    def test_empty_verify_status_branch_diff_and_strict_checkpoint(self) -> None:
+        wt = self.worktree("T1")
+        (wt / "change.txt").write_text("change")
+        orch_worktree.create_checkpoint_commit(wt, "T1")
+        report = orch_worktree.run_verify_gates(self.root, wt, self.cfg)
+        self.assertEqual(report["status"], "SKIPPED")
+        self.assertIsNone(report["passed"])
+        self.assertIn("**SKIPPED** (0/0)", orch_worktree.format_verify_markdown(report))
+        self.assertEqual(report["head_commit"], orch_worktree.head_commit(wt))
+        self.assertIn("change.txt", report["git_branch_diff_stat"])
+        self.assertEqual(report["git_diff_stat"], "")
+        for ref in ("HEAD", "nonexistent-base"):
+            self.cfg["worktree"]["base_ref"] = ref
+            self.assertEqual(orch_worktree.run_verify_gates(self.root, wt, self.cfg)["git_branch_diff_stat"], "")
+
+        (wt / "next.txt").write_text("next")
+        args = ["verify", "--ticket", "T1", "--repo", str(self.root), "--checkpoint"]
+        parser = codex_orch.build_parser()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(codex_orch.cmd_verify(parser.parse_args([*args, "--strict"])), 1)
+            self.assertEqual(orch_worktree.head_commit(wt), report["head_commit"])
+            self.assertEqual(codex_orch.cmd_verify(parser.parse_args(args)), 0)
+        self.assertNotEqual(orch_worktree.head_commit(wt), report["head_commit"])
+        self.assertEqual(orch_worktree.is_working_tree_clean(wt), (True, ""))
+
+    def test_run_summary_and_exit_status_for_skipped_passed_failed_gates(self) -> None:
+        args = codex_orch.build_parser().parse_args([
+            "run", "--repo", str(self.root), "--ticket", "T", "--prompt", "test",
+            "--verify", "--skip-preflight",
+        ])
+        # Replace only the external model command. Exercise the real gates and Git telemetry.
+        with patch.object(codex_orch, "build_codex_cmd", return_value=[sys.executable, "-c", "pass"]):
+            for cmd, status, passed, rc in [
+                (None, "SKIPPED", None, 0), ("exit 0", "PASS", True, 0), ("exit 1", "FAIL", False, 1),
+            ]:
+                with self.subTest(status=status), redirect_stdout(io.StringIO()) as output:
+                    config = "[gates]\n" + (f'check = "{cmd}"\n' if cmd else "")
+                    (self.root / "codex-orch.toml").write_text(config)
+                    self.assertEqual(codex_orch.run_codex(args), rc)
+                    summary = json.loads(output.getvalue())
+                    self.assertEqual(summary["verify_status"], status)
+                    self.assertIs(summary["verify_passed"], passed)
+
+    def test_dirty_auto_merge_blocks_child(self) -> None:
+        initial = orch_worktree.head_commit(self.root)
+        calls = []
+
+        def runner(task, wt):
+            calls.append(task["id"])
+            (wt / "result").write_text("uncommitted")
+            return {"ok": True}
+
+        state = orch_dag.execute_dag(repo_root=self.root, dag=self.dag(), cfg=self.cfg,
+                                     task_runner=runner, auto_merge=True)
+        parent = state["tasks"]["parent"]
+        self.assertEqual(calls, ["parent"])
+        self.assertEqual(parent["status"], "FAILED")
+        self.assertIn("uncommitted changes", parent["error"])
+        self.assertIs(parent["dirty_after"], True)
+        self.assertEqual(parent["head_commit"], initial)
+        self.assertNotIn("merge", parent)
+        self.assertEqual(state["tasks"]["child"]["status"], "BLOCKED")
+        self.assertEqual(orch_worktree.head_commit(self.root), initial)
+
+    def test_stale_child_rejected_before_worker_runs(self) -> None:
+        child = self.worktree("child")
+        calls = []
+
+        def runner(task, wt):
+            calls.append(task["id"])
+            (wt / "result").write_text("done")
+            orch_worktree.create_checkpoint_commit(wt, task["id"])
+            return {"ok": True}
+
+        state = orch_dag.execute_dag(repo_root=self.root, dag=self.dag(), cfg=self.cfg,
+                                     task_runner=runner, auto_merge=True)
+        parent = state["tasks"]["parent"]
+        sha = parent["head_commit"]
+        self.assertEqual(parent["status"], "DONE")
+        self.assertEqual(parent["merge"]["merged_head"], sha)
+        self.assertTrue(orch_worktree.is_ancestor(self.root, sha))
+        self.assertFalse(orch_worktree.is_ancestor(child, sha))
+        self.assertEqual(calls, ["parent"])
+        self.assertEqual(state["tasks"]["child"]["status"], "FAILED")
+        self.assertIn(sha, state["tasks"]["child"]["error"])
+
+    def test_reused_worktree_requires_current_base_even_without_dependencies(self) -> None:
+        self.worktree("parent", "custom-parent")
+        subprocess.run(["git", "commit", "--allow-empty", "-qm", "advance main"], cwd=self.root, check=True)
+        runner = Mock()
+        state = orch_dag.execute_dag(repo_root=self.root, dag=self.dag(), cfg=self.cfg, task_runner=runner)
+        self.assertEqual(state["tasks"]["parent"]["status"], "FAILED")
+        self.assertIn(orch_worktree.head_commit(self.root), state["tasks"]["parent"]["error"])
+        runner.assert_not_called()
+
+    def test_new_worktree_on_old_branch_checks_legacy_dependency_state(self) -> None:
+        dag = self.dag()
+        subprocess.run(["git", "branch", "feat/child"], cwd=self.root, check=True)
+        subprocess.run(["git", "commit", "--allow-empty", "-qm", "parent"], cwd=self.root, check=True)
+        head = orch_worktree.head_commit(self.root)
+        for metadata in ({"merge": {"commit": head[:12]}}, {"merge": {}, "head_commit": head}, {"head_commit": head}):
+            with self.subTest(metadata=metadata):
+                state = orch_dag.load_or_init_state(self.root, dag, reset=True)
+                state["tasks"]["parent"] = {"status": "DONE", **metadata}
+                orch_dag.save_state(self.root, state)
+                runner = Mock()
+                state = orch_dag.execute_dag(repo_root=self.root, dag=dag, cfg=self.cfg, task_runner=runner, resume=True)
+                self.assertEqual(state["tasks"]["child"]["status"], "FAILED")
+                self.assertIn(head[:12], state["tasks"]["child"]["error"])
+                runner.assert_not_called()
+                orch_worktree.remove_worktree(self.root, "child", self.cfg)
+
+    def test_mark_done_checks_dirty_worktree_and_uses_configured_branch(self) -> None:
+        dag = self.dag()
+        wt = self.worktree("parent", "custom-parent")
+        (wt / "result").write_text("review me")
+        args = codex_orch.build_parser().parse_args([
+            "dag", "--repo", str(self.root), "mark-done", dag["dag_path"], "--task", "parent", "--merge",
+        ])
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(codex_orch.cmd_dag(args), 1)
+        self.assertIn("uncommitted changes", err.getvalue())
+        self.assertEqual(orch_dag.load_or_init_state(self.root, dag)["tasks"]["parent"]["status"], "PENDING")
+        orch_worktree.create_checkpoint_commit(wt, "parent")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(codex_orch.cmd_dag(args), 0)
+        self.assertEqual((self.root / "result").read_text(), "review me")
+
+
+class CouncilInvariantTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.cfg = orch_config.load_project_config(self.root)
+        self.critics = orch_council.resolve_critics("codex:architect,codex:premortem", self.cfg)
+
+    @staticmethod
+    def critique(**kwargs) -> dict:
+        return {"ok": True, "duration_seconds": 1.2, "text": f"Reply to {kwargs['tag']}\nVerdict: GO"}
+
+    def open_session(self, **options) -> dict:
+        args = dict(repo_root=self.root, cfg=self.cfg, critics=self.critics, rounds=2,
+                    topic="review", pitch="proposal", evidence="sample measurement", invoker=self.critique)
+        return orch_council.run_council(**(args | options))
+
+    def test_degraded_panel_go_still_cross_examines_successful_critics(self) -> None:
+        critics = [*self.critics, orch_council.parse_critic_spec("codex:debugger", idx=2)]
+
+        def invoker(**kwargs):
+            if kwargs["tag"] == f"r1_{critics[-1]['id']}":
+                return {"ok": False, "timed_out": True, "errors": ["timeout"], "text": ""}
+            return self.critique(**kwargs)
+
+        session = self.open_session(critics=critics, invoker=invoker)
+        self.assertFalse(session["early_stopped"])
+        self.assertEqual(session["rounds_executed"], 2)
+        self.assertEqual(set(session["rounds"]["round_2"]), {c["id"] for c in self.critics})
+        minutes = Path(session["minutes_path"]).read_text()
+        self.assertIn("2/3", minutes)
+        self.assertIn("R2 状态 | R2 结论 | R2 耗时", minutes)
+        self.assertIn("| OK | `GO` | 1.2s | OK | `GO` | 1.2s |", minutes)
+
+    def test_early_stop_only_for_decisive_full_panel(self) -> None:
+        for verdict in ("GO", "KILL", "PIVOT", "NEED_INFO"):
+            with self.subTest(verdict=verdict):
+                results = {c["id"]: {"verdict": verdict} for c in self.critics}
+                stop, reason = orch_council.should_early_stop(results, self.critics, total_requested=2)
+                if verdict in ("GO", "KILL"):
+                    self.assertTrue(stop)
+                    self.assertIn("2/2 requested critics", reason)
+                else:
+                    self.assertEqual((stop, reason), (False, None))
+
+    def test_peer_files_outside_repo_until_both_rounds_finish(self) -> None:
+        fast = self.critics[0]["id"]
+        fast_transcript_written = threading.Event()
+        original_write = Path.write_text
+
+        def signal_after_write(path, *args, **kwargs):
+            result = original_write(path, *args, **kwargs)
+            if path.name == f"round1_{fast}.md":
+                fast_transcript_written.set()
+            return result
+
+        def invoker(**kwargs):
+            tag = kwargs["tag"]
+            self.assertEqual(kwargs["cwd"], self.root)
+            staging = kwargs["artifact_dir"]
+            self.assertFalse(staging.resolve().is_relative_to(self.root))
+            if tag.startswith("r1_") and tag != f"r1_{fast}":
+                self.assertTrue(fast_transcript_written.wait(timeout=5))
+                self.assertTrue((staging / f"round1_{fast}.md").is_file())
+            self.assertFalse((self.root / ".agent_runs" / "_council").exists())
+            self.assertEqual(list(self.root.rglob("*_raw_stdout.log")), [])
+            (staging / f"{tag}_raw_stdout.log").write_text(tag)
+            if tag.startswith("r2_"):
+                self.assertIn("sample measurement", kwargs["prompt_text"])
+                self.assertNotIn("STEELMAN FIRST", kwargs["system_prompt"])
+            return self.critique(**kwargs)
+
+        with patch.object(Path, "write_text", signal_after_write), patch.object(tempfile, "tempdir", str(self.root)):
+            session = self.open_session(invoker=invoker, early_stop=False)
+        archive = Path(session["session_dir"])
+        for i in (1, 2):
+            for c in self.critics:
+                self.assertTrue((archive / f"round{i}_{c['id']}.md").is_file())
+                self.assertTrue((archive / f"r{i}_{c['id']}_raw_stdout.log").is_file())
+
+    def test_disabled_provider_rejected_before_lookup_or_any_critic_launch(self) -> None:
+        with patch.object(orch_providers.shutil, "which") as which, patch.object(subprocess, "run") as run:
+            result = orch_providers.invoke_readonly_provider("claude", "prompt", self.root, orch_config.DEFAULT_CONFIG)
+            self.assertFalse(result["ok"])
+            self.assertEqual((result["exit_code"], result["text"]), (2, ""))
+            self.assertIn("[providers.claude]", result["errors"][0])
+            which.assert_not_called()
+            run.assert_not_called()
+        args = codex_orch.build_parser().parse_args([
+            "council", "--repo", str(self.root), "--topic", "test", "--pitch", "idea",
+            "--critics", "codex:architect,claude:premortem",
+        ])
+        with patch.object(orch_providers, "invoke_readonly_provider") as invoke, redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(codex_orch.cmd_council(args), 2)
+        self.assertIn("[providers.claude]", err.getvalue())
+        invoke.assert_not_called()
+
+    def test_provider_ephemeral_failed_turn_and_env_expansion(self) -> None:
+        self.assertIn("--ephemeral", orch_providers.build_readonly_cmd("codex", self.root, self.cfg))
+        failure = json.dumps({"type": "turn.failed", "error": "interrupted"})
+        self.assertEqual(orch_providers.parse_provider_output("codex", failure)["errors"], ["interrupted"])
+        self.cfg["env"] = {"DATA_ROOT": "~/$COUNCIL_DATA"}
+        proc = subprocess.CompletedProcess([], 1, stdout=failure, stderr="")
+        with (patch.dict(os.environ, {"COUNCIL_DATA": "data"}),
+              patch.object(orch_providers.shutil, "which", return_value="codex"),
+              patch.object(subprocess, "run", return_value=proc) as run):
+            result = orch_providers.invoke_readonly_provider("codex", "prompt", self.root, self.cfg)
+        self.assertEqual(run.call_args.kwargs["env"]["DATA_ROOT"], str(Path.home() / "data"))
+        self.assertFalse(result["ok"])
+
+    def test_continuation_preserves_independent_chair_edits_and_refreshes_evidence(self) -> None:
+        dest = self.root / "archived.md"
+        session = self.open_session(pause_after_r1=True, save_to=dest)
+        local = Path(session["minutes_path"])
+        start = orch_council.CHAIR_SYNTHESIS_START.encode()
+        end = orch_council.CHAIR_SYNTHESIS_END.encode()
+        edits = {}
+        for path in (local, dest):
+            header, remainder = path.read_bytes().split(start)
+            chair, transcripts = remainder.split(end)
+            self.assertEqual(hashlib.sha256(chair).hexdigest(), session["generated_chair_hash"])
+            edits[path] = chair.replace(b"\n", b"\r\n") + f"  Chair — {path.name}  \r\n".encode()
+            path.write_bytes(header + start + edits[path] + end + transcripts)
+
+        (local.parent / "evidence.md").write_text("updated measurement")
+
+        def invoker(**kwargs):
+            self.assertEqual(kwargs["cwd"], self.root)
+            self.assertFalse(kwargs["artifact_dir"].resolve().is_relative_to(self.root))
+            self.assertEqual(list(local.parent.glob("round2_*.md")), [])
+            self.assertIn("## Grounding Evidence & Context (Shared Reference)\nupdated measurement", kwargs["prompt_text"])
+            self.assertNotIn("STEELMAN FIRST", kwargs["system_prompt"])
+            return self.critique(**kwargs)
+
+        orch_council.continue_council(repo_root=self.root, session_ref="latest", cfg=self.cfg,
+                                      steer="measure latency", invoker=invoker)
+        for path in (local, dest):
+            header, remainder = path.read_bytes().split(start)
+            chair, transcripts = remainder.split(end)
+            self.assertEqual(chair, edits[path])
+            self.assertIn(b"measure latency", header)
+            self.assertIn("R2 耗时".encode(), header)
+            for c in self.critics:
+                self.assertIn(f"Reply to r2_{c['id']}".encode(), transcripts)
+
+    def test_completed_session_guard_force_and_no_save(self) -> None:
+        dest = self.root / "archived.md"
+        session = self.open_session(save_to=dest)
+        archive = dest.read_bytes()
+        invoker = Mock(side_effect=self.critique)
+        args = dict(repo_root=self.root, session_ref=session["session_id"], cfg=self.cfg, invoker=invoker)
+        # The full panel reached GO in Round 1. COMPLETED alone must guard this session.
+        self.assertNotIn("round_2", session["rounds"])
+        with self.assertRaisesRegex(ValueError, "force"):
+            orch_council.continue_council(**args)
+        invoker.assert_not_called()
+        cli = codex_orch.build_parser().parse_args([
+            "council", "--repo", str(self.root), "--continue-session", session["session_id"],
+            "--force", "--no-save", "--steer", "rerun", "--format", "json",
+        ])
+        with patch.object(orch_providers, "invoke_readonly_provider", invoker), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(codex_orch.cmd_council(cli), 0)
+        done = json.loads(out.getvalue())
+        self.assertEqual(invoker.call_count, 2)
+        self.assertEqual(dest.read_bytes(), archive)
+        self.assertIn("rerun", Path(done["minutes_path"]).read_text())
+        # A legacy/inconsistent status must not bypass an existing Round 2.
+        done["status"] = "PAUSED_AFTER_R1"
+        (Path(done["session_dir"]) / "session.json").write_text(json.dumps(done))
+        invoker.reset_mock()
+        with self.assertRaisesRegex(ValueError, "force"):
+            orch_council.continue_council(**args)
+        invoker.assert_not_called()
+
+    def test_legacy_minutes_keep_human_text_and_append_update(self) -> None:
+        dest = self.root / "legacy.md"
+        session = self.open_session(save_to=dest, pause_after_r1=True)
+        legacy = "旧版会议纪要\r\nHuman decision  \r\n".encode()
+        dest.write_bytes(legacy)
+        orch_council.continue_council(repo_root=self.root, session_ref=session["session_id"],
+                                      cfg=self.cfg, invoker=self.critique)
+        updated = dest.read_bytes()
+        self.assertTrue(updated.startswith(legacy))
+        self.assertIn("## Round 2 增量更新".encode(), updated)
+        self.assertIn("R2 耗时".encode(), updated)
+        self.assertIn(b"Reply to r2_", updated)
+
+
+class SkillContractTests(unittest.TestCase):
+    def test_profile_review_and_council_scratch_guidance(self) -> None:
+        skill = Path(__file__).resolve().parents[1]
+        rules = ["GEMINI_RULE_TEMPLATE.md", "GEMINI_RULE_RESEARCH_TEMPLATE.md", "GEMINI_RULE_HYBRID_TEMPLATE.md"]
+        for path in [skill / "SKILL.md", *(skill / "resources" / rule for rule in rules)]:
+            with self.subTest(path=path.name):
+                guide = path.read_text()
+                self.assertRegex(guide, r"git diff <base(?:_ref)?>\.\.\.HEAD")
+                self.assertIn("--checkpoint", guide)
+        profiles = (skill / "SKILL.md").read_text().split("### Profile Behavior")[1].split("## Step 2")[0]
+        for term in ("engineering", "research", "hybrid", "new-task", "BACKLOG.md", "REVIEW_LOG.md",
+                     "Scientific Integrity Review"):
+            self.assertIn(term, profiles)
+        council = (skill.parent / "ai-council" / "SKILL.md").read_text()
+        self.assertIn("--pitch-file /tmp/pitch.md --evidence-file /tmp/evidence.md", council)
+        self.assertIn("scratch directory", council)
 
 
 if __name__ == "__main__":

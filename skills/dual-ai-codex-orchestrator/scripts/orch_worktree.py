@@ -41,6 +41,32 @@ def current_branch(cwd: Path) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+def head_commit(cwd: Path) -> str:
+    try:
+        proc = _run_git(cwd, ["rev-parse", "HEAD"])
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def is_working_tree_clean(cwd: Path) -> tuple[bool, str]:
+    proc = _run_git(cwd, ["status", "--short"])
+    if proc.returncode != 0:
+        raise RuntimeError(f"Cannot check working tree in {cwd}: {proc.stderr.strip()}")
+    status_out = proc.stdout.rstrip()
+    return not bool(status_out), status_out
+
+
+def is_ancestor(repo_or_wt: Path, ancestor_sha: str, descendant_ref: str = "HEAD") -> bool:
+    if not ancestor_sha:
+        return False
+    try:
+        proc = _run_git(repo_or_wt, ["merge-base", "--is-ancestor", ancestor_sha, descendant_ref])
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
 def worktree_path_for(repo_root: Path, ticket: str, cfg: dict[str, Any]) -> Path:
     wt_rel = str((cfg.get("worktree") or {}).get("dir") or ".worktrees")
     safe_ticket = re.sub(r"[^a-zA-Z0-9._-]+", "-", ticket.strip())
@@ -213,19 +239,31 @@ def merge_branch_into_base(
     branch: str,
     base_ref: str,
     message: str,
+    worktree_path: Path | None = None,
 ) -> dict[str, Any]:
     """Merge a completed ticket branch into base_ref with --no-ff."""
+    if worktree_path is not None and worktree_path.exists():
+        clean, status = is_working_tree_clean(worktree_path)
+        if not clean:
+            raise RuntimeError(
+                f"Worktree {worktree_path} has uncommitted changes. "
+                f"Commit or checkpoint them before merging.\n{status}"
+            )
+    branch_head = _run_git(repo_root, ["rev-parse", "--verify", branch])
+    if branch_head.returncode != 0:
+        raise RuntimeError(f"Cannot resolve branch '{branch}': {branch_head.stderr.strip()}")
+    merged_head = branch_head.stdout.strip()
     cur = current_branch(repo_root)
     if cur != base_ref:
         co = _run_git(repo_root, ["checkout", base_ref])
         if co.returncode != 0:
             raise RuntimeError(f"Failed to checkout {base_ref}: {co.stderr.strip()}")
-    mg = _run_git(repo_root, ["merge", "--no-ff", branch, "-m", message])
+    mg = _run_git(repo_root, ["merge", "--no-ff", merged_head, "-m", message])
     if mg.returncode != 0:
         _run_git(repo_root, ["merge", "--abort"])
         raise RuntimeError(f"Merge conflict merging '{branch}' into '{base_ref}': {mg.stderr.strip() or mg.stdout.strip()}")
     sha = _run_git(repo_root, ["rev-parse", "--short", "HEAD"]).stdout.strip()
-    return {"merged_branch": branch, "into": base_ref, "commit": sha}
+    return {"merged_branch": branch, "into": base_ref, "commit": sha, "merged_head": merged_head}
 
 
 def create_checkpoint_commit(
@@ -335,13 +373,18 @@ def run_verify_gates(
         )
 
     diff_stat = _run_git(cwd, ["diff", "--stat"]).stdout.strip()
+    base_ref = (cfg.get("worktree") or {}).get("base_ref") or "HEAD"
+    branch_diff = _run_git(cwd, ["diff", "--stat", f"{base_ref}...HEAD", "--"])
     status_short = _run_git(cwd, ["status", "--short"]).stdout.strip()
     report = {
         "ticket": ticket,
         "cwd": str(cwd),
         "branch": current_branch(cwd),
         "checked_at": _utc_now_iso(),
-        "passed": all_passed,
+        "status": ("PASS" if all_passed else "FAIL") if results else "SKIPPED",
+        "passed": all_passed if results else None,
+        "head_commit": head_commit(cwd),
+        "git_branch_diff_stat": branch_diff.stdout.strip() if branch_diff.returncode == 0 else "",
         "gates_run": len(results),
         "gates_passed": sum(1 for r in results if r["passed"]),
         "results": results,
@@ -359,7 +402,7 @@ def run_verify_gates(
 
 
 def format_verify_markdown(report: dict[str, Any]) -> str:
-    verdict = "PASS" if report["passed"] else "FAIL"
+    verdict = report.get("status") or ("PASS" if report.get("passed") else "FAIL")
     lines = [
         f"### Verification Gates: **{verdict}** ({report['gates_passed']}/{report['gates_run']}) — `{report['branch']}`",
     ]

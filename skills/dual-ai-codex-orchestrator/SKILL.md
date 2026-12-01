@@ -30,6 +30,8 @@ codex-orch providers
 codex-orch quota
 ```
 
+If Codex quota reaches 0% or its CLI is unavailable, report the limitation, continue local verification and diff review, and resume delegated work when Codex is available. The user may also choose Direct mode.
+
 ## Step 1: Bootstrap Repository & Project Config (First Time Only)
 
 The **first time** the user asks for dual-AI collaboration in a repository, run (picking `--profile engineering` [default], `research`, or `hybrid`):
@@ -43,6 +45,12 @@ This idempotently:
 - Scaffolds all Git-tracked orchestration records strictly inside **`docs/ai-orchestration/`** (`BACKLOG.md`, `REVIEW_LOG.md`, `tasks/TEMPLATE.md` for `engineering`/`hybrid`; `council/IDEA_TEMPLATE.md` for `research`/`hybrid`) so the project's top-level `docs/` stays clean.
 
 Configure `[worktree].setup` and `[gates]` in `codex-orch.toml` early so every worktree boots ready to test and `codex-orch verify` runs all project gates with **0 LLM tokens**.
+
+### Profile Behavior (`engineering` vs `research` vs `hybrid`)
+
+- **`engineering`** follows the ticket or DAG workflow below, including task records, independent review and merge approval.
+- **`research`** skips `new-task`, `BACKLOG.md` and `REVIEW_LOG.md`. Run approved experiments in isolated worktrees and perform a **Scientific Integrity Review** before accepting results. Check for data or label leakage, confirm the evaluation harness is intact, verify seeds and hyperparameters were recorded, and trace plots and tables to raw logs.
+- **`hybrid`** uses the research workflow for exploratory scripts and the full engineering workflow for core production modules.
 
 ## Step 2: Single Ticket (Worktree Isolated) vs Parallel Task DAG
 
@@ -89,7 +97,9 @@ Run deterministic gates at any time with 0 LLM tokens:
 ```bash
 codex-orch verify --ticket T1
 ```
-Then inspect `git diff` in `.worktrees/<TICKET>` as an independent senior reviewer:
+An empty `[gates]` reports **SKIPPED** (0/0). Use `codex-orch verify --strict` when acceptance requires gates to run.
+
+In `.worktrees/<TICKET>`, inspect `git diff <base_ref>...HEAD` using the actual integration branch or base commit (e.g. `main`). `--checkpoint` commits all changes, so plain `git diff` is empty immediately afterward. Check `git status --short` for later edits, inspect `git diff` and `git diff --cached`, and read any untracked files listed.
 - **Contract compliance**: Wire formats, schemas, CLI flags, and error envelopes match specs.
 - **Oracle Protection**: Inspect diffs on existing test files — REJECT immediately if Codex weakened assertions, deleted/skipped failing tests, or added arbitrary `sleep` hacks to force green checks.
 - **Security & Resilience**: Zero secret/PII leakage, timeouts, process cleanup, edge cases.
@@ -106,4 +116,4 @@ Then inspect `git diff` in `.worktrees/<TICKET>` as an independent senior review
   codex-orch escalate --ticket T1 --verify --checkpoint --quota-guard --prompt-file handoff.md
   ```
 - **Rollback**: If a round regresses a previous working round, reset inside `.worktrees/<TICKET>` to the prior `checkpoint_commit` SHA recorded in `.agent_runs/<TICKET>/run_<NN>/summary.json`.
-- **Approved**: Merge branch `--no-ff` into `main`, remove worktree (`codex-orch worktree remove --ticket T1`), record `codex-orch report --ticket T1` in `docs/ai-orchestration/tasks/<TICKET>-*.md`, and update `docs/ai-orchestration/BACKLOG.md` & `docs/ai-orchestration/REVIEW_LOG.md`.
+- **Approved engineering ticket**: Merge branch `--no-ff` into `main`, remove worktree (`codex-orch worktree remove --ticket T1`), record `codex-orch report --ticket T1` in `docs/ai-orchestration/tasks/<TICKET>-*.md`, and update `docs/ai-orchestration/BACKLOG.md` & `docs/ai-orchestration/REVIEW_LOG.md`.
