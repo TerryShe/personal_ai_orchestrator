@@ -1039,12 +1039,29 @@ class CouncilInvariantTests(unittest.TestCase):
         local = Path(session["minutes_path"])
         start = orch_council.CHAIR_SYNTHESIS_START.encode()
         end = orch_council.CHAIR_SYNTHESIS_END.encode()
+        panel_heading = "### 审稿席位速览（Panel Verdicts）".encode()
+        fields = {
+            "方向偏离自检（Drift Check）": "未偏离核心目标",
+            "Steelman 理解核对": "准确复述了约束",
+            "跑偏/越界提示": "已隔离无关讨论",
+        }
         edits = {}
         for path in (local, dest):
             header, remainder = path.read_bytes().split(start)
             chair, transcripts = remainder.split(end)
+            self.assertIn(panel_heading, header)
+            self.assertNotIn("R2 耗时".encode(), header)
+            self.assertIn("## 1. 核心目标锚点与防跑偏检查".encode(), chair)
+            self.assertIn("## 2. 30 秒决策摘要".encode(), chair)
             self.assertEqual(hashlib.sha256(chair).hexdigest(), session["generated_chair_hash"])
-            edits[path] = chair.replace(b"\n", b"\r\n") + f"  Chair — {path.name}  \r\n".encode()
+            edits[path] = chair
+            for label, note in fields.items():
+                prefix = f"- **{label}**: ".encode()
+                self.assertNotIn(prefix, header)
+                field = next(line for line in chair.splitlines() if line.startswith(prefix))
+                replacement = prefix + f"{note}（{path.name}）  ".encode()
+                edits[path] = edits[path].replace(field, replacement, 1)
+            edits[path] = edits[path].replace(b"\n", b"\r\n")
             path.write_bytes(header + start + edits[path] + end + transcripts)
 
         (local.parent / "evidence.md").write_text("updated measurement")
@@ -1063,8 +1080,11 @@ class CouncilInvariantTests(unittest.TestCase):
             header, remainder = path.read_bytes().split(start)
             chair, transcripts = remainder.split(end)
             self.assertEqual(chair, edits[path])
-            self.assertIn(b"measure latency", header)
-            self.assertIn("R2 耗时".encode(), header)
+            self.assertIn("**人类中途纠偏指令（Round 1 -> Round 2 Steering）**: measure latency".encode(), header)
+            self.assertIn(panel_heading, header)
+            self.assertIn("R2 状态 | R2 结论 | R2 耗时".encode(), header)
+            self.assertIn(b"| OK | `GO` | 1.2s | OK | `GO` | 1.2s |", header)
+            self.assertIn("## 7. 完整原始发言存档（按需展开）".encode(), transcripts)
             for c in self.critics:
                 self.assertIn(f"Reply to r2_{c['id']}".encode(), transcripts)
 
@@ -1102,8 +1122,28 @@ class CouncilInvariantTests(unittest.TestCase):
         session = self.open_session(save_to=dest, pause_after_r1=True)
         legacy = "旧版会议纪要\r\nHuman decision  \r\n".encode()
         dest.write_bytes(legacy)
+        local = Path(session["minutes_path"])
+        start = orch_council.CHAIR_SYNTHESIS_START.encode()
+        end = orch_council.CHAIR_SYNTHESIS_END.encode()
+        drift_fields = (
+            "- **方向偏离自检（Drift Check）**: 审核通过  \r\n"
+            "- **Steelman 理解核对**: 目标与提案一致  \r\n"
+            "- **跑偏/越界提示**: 无\r\n\r\n"
+        ).encode()
+        old_chair = "\r\n\r\n- **主席综合建议**: 继续验证  \r\n\r\n".encode()
+        local.write_bytes(
+            "# Council 会议纪要\r\n\r\n".encode() + drift_fields
+            + "## 2. 30 秒决策摘要（Executive Brief）\r\n\r\n".encode()
+            + b"| R1 |\r\n\r\n" + start + old_chair + end
+        )
         orch_council.continue_council(repo_root=self.root, session_ref=session["session_id"],
                                       cfg=self.cfg, invoker=self.critique)
+        header, remainder = local.read_bytes().split(start)
+        chair, _ = remainder.split(end)
+        self.assertNotIn(drift_fields, header)
+        self.assertIn("R2 耗时".encode(), header)
+        self.assertIn(drift_fields, chair)
+        self.assertTrue(chair.endswith(old_chair))
         updated = dest.read_bytes()
         self.assertTrue(updated.startswith(legacy))
         self.assertIn("## Round 2 增量更新".encode(), updated)

@@ -40,6 +40,9 @@ import orch_providers
 MAX_COUNCIL_ROUNDS = 2
 CHAIR_SYNTHESIS_START = "<!-- council:chair-synthesis:start -->"
 CHAIR_SYNTHESIS_END = "<!-- council:chair-synthesis:end -->"
+_DRIFT_CHECK_FIELD = "- **方向偏离自检（Drift Check）**: "
+_EXECUTIVE_BRIEF_HEADING = "## 2. 30 秒决策摘要（Executive Brief）"
+_PANEL_VERDICTS_HEADING = "### 审稿席位速览（Panel Verdicts）"
 VALID_COUNCIL_MODES = ("research", "architecture", "decision", "debug")
 
 PROFILE_DEFAULT_COUNCIL_MODE: dict[str, str] = {
@@ -450,7 +453,6 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## 1. 核心目标锚点与防跑偏检查（North Star & Drift Check）",
             f"- **原始核心目标（North Star）**: {north_star or '_未单独指定，默认以 Pitch 核心诉求为锚点_'}",
         ]
     )
@@ -458,11 +460,9 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
         lines.append(f"- **人类中途纠偏指令（Round 1 -> Round 2 Steering）**: {human_steering}")
     lines.extend(
         [
-            "- **方向偏离自检（Drift Check）**: `[ ] 未偏离核心目标`  `[ ] 存在部分跑偏讨论（已在下方标注隔离）`",
-            "- **Steelman 理解核对**: _审稿人开篇 2–3 句复述是否准确理解了你的原意，还是在打稻草人？_",
-            "- **跑偏/越界提示**: _由主席（Antigravity）汇总审稿中是否出现偷换问题、过度发散或偏离约束的讨论_",
             "",
-            "## 2. 30 秒决策摘要（Executive Brief）",
+            _PANEL_VERDICTS_HEADING,
+            "",
             "| 审稿席位 | 模型 / 角色 | R1 状态 | R1 结论 | R1 耗时 |"
             + (" R2 状态 | R2 结论 | R2 耗时 |" if r2 else " R2 结论 |"),
             "| :--- | :--- | :---: | :---: | ---: |" + (" :---: | :---: | ---: |" if r2 else " :---: |"),
@@ -510,6 +510,14 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
         [
             "",
             CHAIR_SYNTHESIS_START,
+            "",
+            "## 1. 核心目标锚点与防跑偏检查（North Star & Drift Check）",
+            "",
+            f"{_DRIFT_CHECK_FIELD}`[ ] 未偏离核心目标`  `[ ] 存在部分跑偏讨论（已在下方标注隔离）`",
+            "- **Steelman 理解核对**: _审稿人开篇 2–3 句复述是否准确理解了你的原意，还是在打稻草人？_",
+            "- **跑偏/越界提示**: _由主席（Antigravity）汇总审稿中是否出现偷换问题、过度发散或偏离约束的讨论_",
+            "",
+            _EXECUTIVE_BRIEF_HEADING,
             "",
             "- **主席综合建议**: `[ ] GO`  `[ ] PIVOT`  `[ ] KILL`  `[ ] NEED_INFO`",
             "- **一句话结论**: _由主席（Antigravity）在阅读全部审稿原文后填写_",
@@ -701,11 +709,24 @@ def _persist_session(
         content = generated
         if path.is_file():
             existing = path.read_bytes()
-            _, has_start, tail = existing.partition(start)
+            existing_header, has_start, tail = existing.partition(start)
             old_chair, has_end, _ = tail.partition(end)
             if has_start and has_end:
-                if previous_hash and hashlib.sha256(old_chair).hexdigest() != previous_hash:
-                    content = header + start + old_chair + end + transcripts
+                edited = previous_hash and hashlib.sha256(old_chair).hexdigest() != previous_hash
+                chair_to_write = old_chair if edited else chair
+
+                # Earlier marked minutes placed the Drift Check above the synthesis marker.
+                drift_field = _DRIFT_CHECK_FIELD.encode()
+                brief_heading = _EXECUTIVE_BRIEF_HEADING.encode()
+                _, has_drift, old_drift = existing_header.partition(b"\n" + drift_field)
+                old_fields, has_brief, _ = old_drift.partition(b"\n" + brief_heading)
+                if has_drift and has_brief and _PANEL_VERDICTS_HEADING.encode() not in existing_header:
+                    drift_intro, _, _ = chair.partition(drift_field)
+                    _, _, generated_brief = chair.partition(brief_heading)
+                    brief_body = old_chair if edited else generated_brief
+                    chair_to_write = drift_intro + drift_field + old_fields + b"\n" + brief_heading + brief_body
+
+                content = header + start + chair_to_write + end + transcripts
             elif session.get("generated_minutes_hash") != hashlib.sha256(existing).hexdigest():
                 _, _, metadata_and_table = header.partition(b"\n\n")
                 content = existing + "\n\n## Round 2 增量更新\n\n".encode() + metadata_and_table + transcripts
