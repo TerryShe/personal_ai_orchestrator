@@ -701,10 +701,10 @@ def _resolve_exec_cwd(
     branch_arg: str | None = None,
     base_ref_arg: str | None = None,
 ) -> tuple[Path, dict[str, Any] | None]:
-    if use_worktree_arg is False:
-        return repo_root, None
     if cd_arg:
         return Path(cd_arg).expanduser().resolve(), None
+    if use_worktree_arg is False:
+        return repo_root, None
 
     existing_wt = orch_worktree.worktree_path_for(repo_root, ticket, cfg)
     use_wt = use_worktree_arg if use_worktree_arg is not None else bool((cfg.get("defaults") or {}).get("worktree", False))
