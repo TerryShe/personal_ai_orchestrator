@@ -602,7 +602,7 @@ def _execute_codex(
     )
 
     verify_report: dict[str, Any] | None = None
-    if verify and (cfg.get("gates") or verify_gates):
+    if verify:
         verify_report = orch_worktree.run_verify_gates(
             repo_root=repo_root,
             cwd=cwd,
@@ -646,6 +646,7 @@ def _execute_codex(
         "usage": parsed["usage"],
         "errors": parsed["errors"],
         "verify_passed": verify_report["passed"] if verify_report is not None else None,
+        "verify_status": verify_report.get("status") if verify_report is not None else None,
         "checkpoint_commit": checkpoint_info.get("commit") if checkpoint_info else None,
         "git_status_after": git_diff_stat(cwd),
         "last_message_preview": last_msg[:1500],
@@ -665,7 +666,7 @@ def _execute_codex(
         print(json.dumps(summary, indent=2, ensure_ascii=False))
 
     effective_rc = returncode
-    if effective_rc == 0 and verify_report is not None and not verify_report["passed"]:
+    if effective_rc == 0 and verify_report is not None and verify_report["passed"] is False:
         effective_rc = 1
     return effective_rc, summary
 
@@ -949,7 +950,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    if args.checkpoint and args.ticket and report["passed"]:
+    success = report["passed"] is True or (report["status"] == "SKIPPED" and not args.strict)
+    if args.checkpoint and args.ticket and success:
         report["checkpoint"] = orch_worktree.create_checkpoint_commit(
             cwd=cwd, ticket=args.ticket, label="verified"
         )
@@ -958,7 +960,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:
         print(orch_worktree.format_verify_markdown(report))
-    return 0 if report["passed"] else 1
+    return 0 if success else 1
 
 
 def cmd_checkpoint(args: argparse.Namespace) -> int:
@@ -1056,13 +1058,19 @@ def cmd_dag(args: argparse.Namespace) -> int:
             return 2
         entry = state["tasks"][args.task]
         if args.merge:
-            branch = entry.get("branch") or f"feat/{slugify(args.task)}"
+            task_spec = next((t for t in dag["tasks"] if t["id"] == args.task), {})
+            branch = entry.get("branch") or task_spec.get("branch") or f"feat/{slugify(args.task)}"
+            wt_path = (
+                Path(entry["worktree_path"]) if entry.get("worktree_path")
+                else orch_worktree.worktree_path_for(repo_root, args.task, cfg)
+            )
             try:
                 entry["merge"] = orch_worktree.merge_branch_into_base(
                     repo_root=repo_root,
                     branch=branch,
                     base_ref=dag["base_ref"],
                     message=f"merge(dag): {args.task} approved",
+                    worktree_path=wt_path if wt_path.exists() else None,
                 )
             except RuntimeError as exc:
                 print(f"Error: {exc}", file=sys.stderr)
@@ -1693,6 +1701,8 @@ def cmd_council(args: argparse.Namespace) -> int:
                 session_ref=args.continue_session,
                 cfg=cfg,
                 steer=str(args.steer or ""),
+                force=args.force,
+                no_save=args.no_save,
                 timeout=args.timeout,
                 anonymize_peers=False if args.no_anonymize else None,
                 save_to=save_to,
@@ -1769,6 +1779,15 @@ def cmd_council(args: argparse.Namespace) -> int:
         }
         print(json.dumps(preview, indent=2, ensure_ascii=False))
         return 0
+
+    for c in critics:
+        prov = c["provider"]
+        if not orch_providers.is_provider_enabled(prov, cfg):
+            print(
+                f"Council error: provider '{prov}' is disabled. Set enabled = true in [providers.{prov}].",
+                file=sys.stderr,
+            )
+            return 2
 
     session = orch_council.run_council(
         repo_root=repo_root,
@@ -2006,7 +2025,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cn.add_argument(
         "--no-early-stop",
         action="store_true",
-        help="Run Round 2 even if all Round 1 critics converged unanimously on the same verdict",
+        help="Run Round 2 even if the full Round 1 panel unanimously returned GO or KILL",
     )
     p_cn.add_argument(
         "--no-anonymize",
@@ -2024,6 +2043,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep Council Minutes only in git-ignored `.agent_runs/_council/` without writing to `<council_dir>`",
     )
     p_cn.add_argument("--repo", help="Target repository root")
+    p_cn.add_argument("--force", action="store_true", help="Allow continuing a completed session")
     p_cn.add_argument("--dry-run", action="store_true", help="Preview council panel without calling models")
     p_cn.add_argument("--format", default="markdown", choices=["markdown", "json"])
 
@@ -2080,7 +2100,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--repo", help="Target repository root")
     p_ver.add_argument("--cwd", help="Explicit directory to run gates in")
     p_ver.add_argument("--timeout", type=int, help="Per-gate timeout in seconds")
-    p_ver.add_argument("--checkpoint", action="store_true", help="Create checkpoint commit if gates pass")
+    p_ver.add_argument("--strict", action="store_true", help="Fail with exit code 1 if no gates run")
+    p_ver.add_argument("--checkpoint", action="store_true", help="Create a checkpoint if verify exits successfully")
     p_ver.add_argument("--format", default="markdown", choices=["markdown", "json"])
 
     p_cp = sub.add_parser("checkpoint", help="Create a rollback `wip(<TICKET>)` commit on feature branch")

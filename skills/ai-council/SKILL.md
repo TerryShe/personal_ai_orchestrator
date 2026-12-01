@@ -39,9 +39,13 @@ Available specialized critic personas: `reviewer2`, `premortem` (*"assume it fai
 2. **Gather Grounding Evidence (`evidence.md`)**: Pull real prior art, repo code/metrics, or bug logs before calling external models.
 3. **Draft the Pitch (`pitch.md`)**: Concise problem statement, candidate proposal, and key assumptions.
 
+Keep temporary `pitch.md` and `evidence.md` in `/tmp/` or the agent's scratch directory. Never leave them untracked in the repository root.
+
 ## Step 2: Run Read-Only Council (Optional Mid-Debate Human Steering)
 
-Council runs are strictly **read-only**, enforce **Steelman-first** (2–3 sentence faithful restatement before critiquing so you immediately spot strawmen), shuffle peer order in Round 2 (anti-position-bias), **auto early-stop** if Round 1 reaches a clear unanimous verdict, and hard-cap at `<= 2` rounds:
+Critics inspect the repository read-only. Round 1 opens with a 2–3 sentence Steelman. Round 2 shuffles the order of peer critiques. Early-stop requires the full requested panel to return a unanimous `GO` or `KILL`. A degraded panel, `PIVOT` or `NEED_INFO` leaves cross-examination open.
+
+The default configuration has one critic and `--rounds` defaults to 1. For Round 2 or `--pause-after-r1`, specify at least two critics in `--critics`. Cross-examination needs two successful Round 1 critiques.
 
 ```bash
 codex-orch providers
@@ -50,14 +54,14 @@ codex-orch providers
 # (automatically archives human-readable minutes to `docs/ai-orchestration/council/<YYYYMMDD>-<topic>.md`!):
 codex-orch council --topic sparse-routing --mode research \
   --north-star "Cut decode KV memory >=40% at <0.1 PPL cost without retraining." \
-  --pitch-file pitch.md --evidence-file evidence.md \
+  --pitch-file /tmp/pitch.md --evidence-file /tmp/evidence.md \
   --critics codex:reviewer2,codex:premortem \
   --rounds 2
 
 # Co-STORM style Human-in-the-Loop mid-debate steering (pause after R1 -> human steers -> R2):
 codex-orch council --topic storage-engine --mode architecture \
   --north-star "Single-node local durability with zero external DB ops." \
-  --pitch-file pitch.md --evidence-file evidence.md \
+  --pitch-file /tmp/pitch.md --evidence-file /tmp/evidence.md \
   --critics codex:architect,codex:premortem \
   --pause-after-r1
 
@@ -67,6 +71,10 @@ codex-orch council --continue-session latest \
 ```
 
 ## Step 3: Mandatory Chair Synthesis — Human-Readable Council Minutes
+
+In an uninitialized repository, use `--no-save` to avoid creating an untracked `docs/ai-orchestration/` folder. On continuation it also keeps the saved archive untouched.
+
+`--continue-session` refreshes the executive table, steering and transcripts. Edit the Chair synthesis between `<!-- council:chair-synthesis:start -->` and `<!-- council:chair-synthesis:end -->` to preserve it across rounds. Continuing an already-`COMPLETED` session requires `--force`.
 
 `codex-orch council` automatically writes a structured skeleton + Mermaid overview + folded verbatim transcripts (`<details>`) to **`docs/ai-orchestration/council/<YYYYMMDD>-<topic>.md`** (configurable via `codex-orch.toml` `[paths]`; pass `--no-save` for throwaway scratch runs only stored in `.agent_runs/_council/`).
 

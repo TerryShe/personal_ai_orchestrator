@@ -19,6 +19,13 @@ SUPPORTED_PROVIDERS = ("codex", "claude", "gemini")
 CLAUDE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
+def is_provider_enabled(provider: str, cfg: dict[str, Any]) -> bool:
+    prov = provider.strip().lower()
+    spec = (cfg.get("providers") or {}).get(prov)
+    spec = spec if isinstance(spec, dict) else {}
+    return bool(spec.get("enabled", prov == "codex"))
+
+
 def _probe_binary_version(bin_path: str) -> str | None:
     try:
         proc = subprocess.run(
@@ -49,7 +56,7 @@ def detect_providers(cfg: dict[str, Any]) -> list[dict[str, Any]]:
                 "bin": bin_name,
                 "resolved_path": resolved,
                 "installed": resolved is not None,
-                "enabled": bool(spec.get("enabled", name == "codex")),
+                "enabled": is_provider_enabled(name, cfg),
                 "version": version,
                 "default_model": spec.get("default_model") or None,
                 "default_effort": spec.get("default_effort") or None,
@@ -128,6 +135,7 @@ def build_readonly_cmd(
         cmd = [
             bin_name,
             "exec",
+            "--ephemeral",
             "--json",
             "--sandbox",
             "read-only",
@@ -210,8 +218,8 @@ def parse_provider_output(
                 item = evt.get("item") or {}
                 if item.get("type") == "agent_message" and item.get("text"):
                     text = str(item["text"])
-            elif etype == "error":
-                errors.append(str(evt.get("message") or evt))
+            elif etype in ("error", "turn.failed"):
+                errors.append(str(evt.get("message") or evt.get("error") or evt))
 
         if last_msg_path is not None and last_msg_path.is_file():
             file_text = last_msg_path.read_text(encoding="utf-8", errors="replace").strip()
@@ -266,19 +274,26 @@ def invoke_readonly_provider(
     prov = provider.strip().lower()
     spec = (cfg.get("providers") or {}).get(prov) or {}
     bin_name = str(spec.get("bin") or prov)
-    resolved_bin = shutil.which(bin_name)
-    if resolved_bin is None:
+    if not is_provider_enabled(prov, cfg):
+        error = f"Provider '{prov}' is disabled. Set enabled = true in [providers.{prov}]."
+        exit_code = 2
+    elif shutil.which(bin_name) is None:
+        error = f"Provider CLI '{bin_name}' not found on PATH."
+        exit_code = 127
+    else:
+        error = None
+    if error:
         return {
             "ok": False,
             "provider": prov,
-            "exit_code": 127,
+            "exit_code": exit_code,
             "duration_seconds": 0.0,
             "timed_out": False,
             "model": model or spec.get("default_model"),
             "effort": effort or spec.get("default_effort"),
             "session_id": None,
             "usage": {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0},
-            "errors": [f"Provider CLI '{bin_name}' not found on PATH."],
+            "errors": [error],
             "text": "",
         }
 
@@ -305,7 +320,7 @@ def invoke_readonly_provider(
 
     env = os.environ.copy()
     for k, v in (cfg.get("env") or {}).items():
-        env[str(k)] = str(v)
+        env[str(k)] = os.path.expandvars(os.path.expanduser(str(v)))
 
     t0 = time.monotonic()
     timed_out = False

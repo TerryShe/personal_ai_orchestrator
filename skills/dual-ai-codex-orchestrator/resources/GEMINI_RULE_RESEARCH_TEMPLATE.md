@@ -8,7 +8,7 @@ This repository uses the lightweight **`research`** profile with 3 auto-routed w
    - Lock the user's `--north-star` objective and gather quick evidence first, confirm in one sentence before invoking external models, run `codex-orch council` (read-only, blind-first, `<= 2` rounds), and deliver human-readable **Council Minutes** (Drift Check, Contention Matrix, `GO / PIVOT / KILL` recommendation & cheapest falsification MVP).
 3. **`Build (Research)` (Load `dual-ai-codex-orchestrator` Skill)**: Once an experiment or prototype is approved (`GO`), delegate implementation to `codex-orch run --worktree`:
    - Skip heavy software-engineering boilerplate (backlog/task-sheet ceremonies) during early falsification.
-   - Enforce **Scientific Integrity Review** on every `git diff`: zero data/label leakage, unmodified evaluation harness (anti-reward-hacking), fixed seeds & logged hyperparameters, and plot/table fidelity against raw logs.
+   - Enforce **Scientific Integrity Review** using `git diff <base>...HEAD` against the experiment base. Check `git status --short`, `git diff` and `git diff --cached` for uncommitted changes. After `--checkpoint` commits all changes, plain `git diff` is empty. Review for zero data/label leakage, unmodified evaluation harness (anti-reward-hacking), fixed seeds & logged hyperparameters, and plot/table fidelity against raw logs.
 
 - **Unified Records Location**: Store all Git-tracked AI orchestration records (Council minutes, idea pitches, and decision records) strictly under `docs/ai-orchestration/council/`; raw traces live in git-ignored `.agent_runs/`.
 

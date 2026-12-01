@@ -8,12 +8,12 @@ Supports 4 orthogonal high-stakes evaluation modes:
 
 Protocol guardrails:
   - North-Star scope anchor injected in every round to prevent topic drift.
-  - Mandatory Steelman-first (2-3 sentences) so humans immediately spot strawman critiques.
+  - Round 1 opens with a Steelman (2-3 sentences) so humans can spot strawman critiques.
   - Round 1: Concurrent blind independent critiques (zero anchoring bias).
   - Optional pause after Round 1 (`pause_after_r1=True`) + Human Moderator steering
     (`continue_council(..., steer=...)`, inspired by Co-STORM) before Round 2.
-  - Auto Early Stopping when Round 1 reaches a clear unanimous verdict (saves tokens & prevents
-    forced nitpicking), overridable via `early_stop=False`.
+  - Auto Early Stopping when the full Round 1 panel returns unanimous GO or KILL,
+    overridable via `early_stop=False`.
   - Round 2 (hard-capped at 2 rounds): Anonymized & position-shuffled cross-examination.
   - Output: Human-readable `council_minutes.md` with Drift Check, Mermaid Contention Map,
             Contention Matrix, Unrefuted Minority Report, Sycophancy Audit, Revisit Triggers
@@ -22,9 +22,12 @@ Protocol guardrails:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import re
+import shutil
+import tempfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
@@ -35,6 +38,11 @@ import orch_config
 import orch_providers
 
 MAX_COUNCIL_ROUNDS = 2
+CHAIR_SYNTHESIS_START = "<!-- council:chair-synthesis:start -->"
+CHAIR_SYNTHESIS_END = "<!-- council:chair-synthesis:end -->"
+_DRIFT_CHECK_FIELD = "- **方向偏离自检（Drift Check）**: "
+_EXECUTIVE_BRIEF_HEADING = "## 2. 30 秒决策摘要（Executive Brief）"
+_PANEL_VERDICTS_HEADING = "### 审稿席位速览（Panel Verdicts）"
 VALID_COUNCIL_MODES = ("research", "architecture", "decision", "debug")
 
 PROFILE_DEFAULT_COUNCIL_MODE: dict[str, str] = {
@@ -129,17 +137,22 @@ MODE_RUBRICS: dict[str, str] = {
     ),
 }
 
-ANTI_SYCOPHANCY_RULES = (
-    "STRICT ANTI-SYCOPHANCY, STEELMAN & SCOPE-GUARD PROTOCOL:\n"
-    "- STEELMAN FIRST: Open with a 2-3 sentence `## Steelman` section stating the strongest, most "
-    "charitable version of the proposal and the exact conditions under which it would succeed — "
-    "so the human can verify you understood it and are NOT attacking a strawman — BEFORE critiquing.\n"
+_SHARED_CRITIQUE_RULES = (
     "- NO EMPTY PRAISE: Do NOT flatter ('great idea', 'interesting direction', 'you are right').\n"
     "- SCOPE GUARD: Stay anchored to the North Star goal. If you challenge the goal itself, tag "
     "that point `[SCOPE CHALLENGE]` instead of silently changing the subject.\n"
     "- FACT ANCHORING: Do NOT invent citations or unverified facts; mark unknowns as `[NEEDS CHECK]`.\n"
     "- Keep your critique crisp, dense, and structured in Markdown (<= 700 words)."
 )
+
+ANTI_SYCOPHANCY_RULES = (
+    "STRICT ANTI-SYCOPHANCY, STEELMAN & SCOPE-GUARD PROTOCOL:\n"
+    "- STEELMAN FIRST: Open with a 2-3 sentence `## Steelman` section stating the strongest, most "
+    "charitable version of the proposal and the exact conditions under which it would succeed — "
+    "so the human can verify you understood it and are NOT attacking a strawman — BEFORE critiquing.\n"
+    + _SHARED_CRITIQUE_RULES
+)
+ROUND2_ANTI_SYCOPHANCY_RULES = "STRICT ANTI-SYCOPHANCY & SCOPE-GUARD PROTOCOL:\n" + _SHARED_CRITIQUE_RULES
 
 
 def _slugify(text: str) -> str:
@@ -199,20 +212,22 @@ def extract_verdict(text: str) -> str:
 
 
 def should_early_stop(
-    round1_results: dict[str, dict[str, Any]], ok_critics: list[dict[str, Any]]
+    round1_results: dict[str, dict[str, Any]], ok_critics: list[dict[str, Any]],
+    *, total_requested: int | None = None,
 ) -> tuple[bool, str | None]:
-    """Skip Round 2 when all Round 1 critics converge unanimously on a concrete verdict."""
-    if len(ok_critics) < 2:
+    """Skip Round 2 only for a full panel's unanimous GO or KILL."""
+    eff_total = total_requested if total_requested is not None else len(ok_critics)
+    if len(ok_critics) < 2 or len(ok_critics) < eff_total:
         return False, None
     verdicts = [
         str((round1_results.get(c["id"]) or {}).get("verdict") or "-") for c in ok_critics
     ]
-    if all(v in ("GO", "PIVOT", "KILL", "NEED_INFO") for v in verdicts) and len(set(verdicts)) == 1:
+    if verdicts[0] in ("GO", "KILL") and len(set(verdicts)) == 1:
         unanimous = verdicts[0]
         return (
             True,
             (
-                f"Unanimous Round 1 verdict (`{unanimous}`) across all {len(ok_critics)} critics; "
+                f"Unanimous Round 1 verdict (`{unanimous}`) across {len(ok_critics)}/{eff_total} requested critics; "
                 "auto-stopped before Round 2 to save cost and avoid forced nitpicking."
             ),
         )
@@ -351,16 +366,21 @@ def build_round2_prompt(
     peer_round1_outputs: list[tuple[str, str]],
     north_star: str = "",
     human_steering: str = "",
+    evidence: str = "",
 ) -> tuple[str, str]:
     """Return `(system_prompt, user_prompt)` for capped Round 2 cross-examination."""
     sys_prompt = (
         f"{_persona_prompt(own_critic['role'])}\n\n"
-        f"{ANTI_SYCOPHANCY_RULES}\n"
+        f"{ROUND2_ANTI_SYCOPHANCY_RULES}\n"
         "- ROUND 2 CROSS-EXAMINATION RULE: Do NOT capitulate to peer pressure. "
         "Concede a point ONLY if a peer gave concrete logical or empirical evidence you missed; "
         "otherwise defend your objection sharply and isolate the exact unresolved disagreement."
     )
     peers_section = [f"### {label}\n{body.strip()}" for label, body in peer_round1_outputs]
+    evidence_section = (
+        f"## Grounding Evidence & Context (Shared Reference)\n{evidence.strip()}\n\n"
+        if evidence.strip() else ""
+    )
     anchor_line = f"\n**North Star**: {north_star.strip()}\n" if north_star.strip() else ""
     steer_section = (
         f"\n## Human Moderator Steering (Mandatory Course-Correction After Round 1)\n"
@@ -374,6 +394,7 @@ def build_round2_prompt(
         f"**Topic**: {topic} ({mode}){anchor_line}"
         f"{steer_section}\n"
         f"## Original Pitch\n{pitch.strip()}\n\n"
+        f"{evidence_section}"
         f"## Your Round 1 Position\n{own_round1_text.strip()}\n\n"
         f"## Other Panelists' Round 1 Critiques (Order Shuffled)\n"
         + "\n\n".join(peers_section)
@@ -416,7 +437,8 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
 
     if failed_r1:
         lines.append(
-            f"- **席位降级提示（Degraded Panel）**: `{', '.join(failed_r1)}` 未返回有效结果，已使用其余成功席位完成审议。"
+            f"- **席位降级提示（Degraded Panel）**: {len(critics) - len(failed_r1)}/{len(critics)} "
+            f"席返回有效结果。`{', '.join(failed_r1)}` 未返回有效结果，降级评审不能触发一致早停。"
         )
     if session.get("early_stopped"):
         lines.append(
@@ -431,7 +453,6 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
-            "## 1. 核心目标锚点与防跑偏检查（North Star & Drift Check）",
             f"- **原始核心目标（North Star）**: {north_star or '_未单独指定，默认以 Pitch 核心诉求为锚点_'}",
         ]
     )
@@ -439,13 +460,12 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
         lines.append(f"- **人类中途纠偏指令（Round 1 -> Round 2 Steering）**: {human_steering}")
     lines.extend(
         [
-            "- **方向偏离自检（Drift Check）**: `[ ] 未偏离核心目标`  `[ ] 存在部分跑偏讨论（已在下方标注隔离）`",
-            "- **Steelman 理解核对**: _审稿人开篇 2–3 句复述是否准确理解了你的原意，还是在打稻草人？_",
-            "- **跑偏/越界提示**: _由主席（Antigravity）汇总审稿中是否出现偷换问题、过度发散或偏离约束的讨论_",
             "",
-            "## 2. 30 秒决策摘要（Executive Brief）",
-            "| 审稿席位 | 模型 / 角色 | R1 状态 | R1 结论 | R1 耗时 | R2 结论 |",
-            "| :--- | :--- | :---: | :---: | ---: | :---: |",
+            _PANEL_VERDICTS_HEADING,
+            "",
+            "| 审稿席位 | 模型 / 角色 | R1 状态 | R1 结论 | R1 耗时 |"
+            + (" R2 状态 | R2 结论 | R2 耗时 |" if r2 else " R2 结论 |"),
+            "| :--- | :--- | :---: | :---: | ---: |" + (" :---: | :---: | ---: |" if r2 else " :---: |"),
         ]
     )
 
@@ -461,7 +481,12 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
         used_effort = o1.get("effort") or c.get("effort")
         eff_suffix = f" ({used_effort})" if used_effort else ""
         prof = f"`{c['provider']}/{used_model}{eff_suffix}` (`{c['role']}`)"
-        lines.append(f"| `{c['peer_label']}` | {prof} | {st1} | `{v1}` | {dur1} | `{v2}` |")
+        r2_cells = f" `{v2}` |"
+        if r2:
+            st2 = ("OK" if o2.get("ok") else "ERR") if o2 else "-"
+            dur2 = f"{o2.get('duration_seconds', 0.0):.1f}s" if o2 else "-"
+            r2_cells = f" {st2} | `{v2}` | {dur2} |"
+        lines.append(f"| `{c['peer_label']}` | {prof} | {st1} | `{v1}` | {dur1} |{r2_cells}")
 
     # Compact Mermaid overview skeleton (Chair enriches labels during synthesis)
     mermaid_lines = [
@@ -484,6 +509,16 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
     lines.extend(
         [
             "",
+            CHAIR_SYNTHESIS_START,
+            "",
+            "## 1. 核心目标锚点与防跑偏检查（North Star & Drift Check）",
+            "",
+            f"{_DRIFT_CHECK_FIELD}`[ ] 未偏离核心目标`  `[ ] 存在部分跑偏讨论（已在下方标注隔离）`",
+            "- **Steelman 理解核对**: _审稿人开篇 2–3 句复述是否准确理解了你的原意，还是在打稻草人？_",
+            "- **跑偏/越界提示**: _由主席（Antigravity）汇总审稿中是否出现偷换问题、过度发散或偏离约束的讨论_",
+            "",
+            _EXECUTIVE_BRIEF_HEADING,
+            "",
             "- **主席综合建议**: `[ ] GO`  `[ ] PIVOT`  `[ ] KILL`  `[ ] NEED_INFO`",
             "- **一句话结论**: _由主席（Antigravity）在阅读全部审稿原文后填写_",
             "",
@@ -502,7 +537,8 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
         ]
     )
 
-    if r2:
+    include_r2_audit = bool(r2) or status == "PAUSED_AFTER_R1"
+    if include_r2_audit:
         lines.extend(
             [
                 "## 5. 立场演变与防奉承审计（Round 1 -> Round 2 Audit）",
@@ -513,7 +549,7 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
             ]
         )
 
-    next_sec = 6 if r2 else 5
+    next_sec = 6 if include_r2_audit else 5
     lines.extend(
         [
             f"## {next_sec}. 最小验证动作、人类拍板与推翻条件（ADR 留档区）",
@@ -525,6 +561,8 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
             "  - **最终拍板**: `[ ] GO`  `[ ] PIVOT`  `[ ] KILL`  `[ ] NEED_INFO`",
             "  - **否决的替代方案及原因**: _记录放弃了哪条路、为什么_",
             "  - **Revisit Triggers（触发重新评估的条件）**: _当什么新数据/指标/成本变化出现时，应推翻今天这个决定？_",
+            "",
+            CHAIR_SYNTHESIS_END,
             "",
             f"## {next_sec + 1}. 完整原始发言存档（按需展开）",
             "",
@@ -582,6 +620,7 @@ def _run_round2(
     pitch: str,
     north_star: str,
     human_steering: str,
+    evidence: str = "",
     ok_r1: list[dict[str, Any]],
     round1_results: dict[str, dict[str, Any]],
     cfg: dict[str, Any],
@@ -604,6 +643,7 @@ def _run_round2(
             peer_round1_outputs=peers_payload,
             north_star=north_star,
             human_steering=human_steering,
+            evidence=evidence,
         )
         res = call_provider(
             provider=c["provider"],
@@ -655,22 +695,63 @@ def _persist_session(
     session_dir: Path,
     session: dict[str, Any],
     save_to: Path | None = None,
+    no_save: bool = False,
 ) -> dict[str, Any]:
-    minutes_md = format_council_minutes_markdown(session)
+    generated = format_council_minutes_markdown(session).encode("utf-8")
+    start = CHAIR_SYNTHESIS_START.encode()
+    end = CHAIR_SYNTHESIS_END.encode()
+    header, remainder = generated.split(start, 1)
+    chair, transcripts = remainder.split(end, 1)
+    new_chair_hash = hashlib.sha256(chair).hexdigest()
+    prev_chair_hash = session.get("generated_chair_hash")
+
+    def write_minutes(path: Path, previous_hash: str | None) -> None:
+        content = generated
+        if path.is_file():
+            existing = path.read_bytes()
+            existing_header, has_start, tail = existing.partition(start)
+            old_chair, has_end, _ = tail.partition(end)
+            if has_start and has_end:
+                edited = previous_hash and hashlib.sha256(old_chair).hexdigest() != previous_hash
+                chair_to_write = old_chair if edited else chair
+
+                # Earlier marked minutes placed the Drift Check above the synthesis marker.
+                drift_field = _DRIFT_CHECK_FIELD.encode()
+                brief_heading = _EXECUTIVE_BRIEF_HEADING.encode()
+                _, has_drift, old_drift = existing_header.partition(b"\n" + drift_field)
+                old_fields, has_brief, _ = old_drift.partition(b"\n" + brief_heading)
+                if has_drift and has_brief and _PANEL_VERDICTS_HEADING.encode() not in existing_header:
+                    drift_intro, _, _ = chair.partition(drift_field)
+                    _, _, generated_brief = chair.partition(brief_heading)
+                    brief_body = old_chair if edited else generated_brief
+                    chair_to_write = drift_intro + drift_field + old_fields + b"\n" + brief_heading + brief_body
+
+                content = header + start + chair_to_write + end + transcripts
+            elif session.get("generated_minutes_hash") != hashlib.sha256(existing).hexdigest():
+                _, _, metadata_and_table = header.partition(b"\n\n")
+                content = existing + "\n\n## Round 2 增量更新\n\n".encode() + metadata_and_table + transcripts
+        path.write_bytes(content)
+
     minutes_path = session_dir / "council_minutes.md"
-    minutes_path.write_text(minutes_md, encoding="utf-8")
+    write_minutes(minutes_path, prev_chair_hash)
     session["minutes_path"] = str(minutes_path)
     session["decision_card_path"] = str(minutes_path)
 
     target_save = save_to
     if target_save is None and session.get("saved_report_path"):
         target_save = Path(str(session["saved_report_path"]))
-    if target_save is not None:
+    if target_save is not None and not no_save:
         dest = target_save if target_save.is_absolute() else (repo_root / target_save)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(minutes_md, encoding="utf-8")
+        # A --no-save continuation may leave the archive a generation behind the local minutes.
+        archive_hash = session.get("saved_generated_chair_hash", prev_chair_hash)
+        if dest.resolve() != minutes_path.resolve():
+            write_minutes(dest, archive_hash)
         session["saved_report_path"] = str(dest)
+        session["saved_generated_chair_hash"] = new_chair_hash
 
+    session["generated_chair_hash"] = new_chair_hash
+    session["generated_minutes_hash"] = hashlib.sha256(generated).hexdigest()
     (session_dir / "session.json").write_text(
         json.dumps(session, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
@@ -701,6 +782,16 @@ def resolve_council_session_dir(repo_root: Path, session_ref: str) -> Path:
     if by_id.is_dir() and (by_id / "session.json").is_file():
         return by_id
     raise FileNotFoundError(f"Council session not found: '{session_ref}'")
+
+
+def _staging_parent(repo_root: Path) -> Path | None:
+    """Keep transcripts outside the checkout even when TMPDIR points into it."""
+    root = repo_root.resolve()
+    if Path(tempfile.gettempdir()).resolve().is_relative_to(root):
+        if root == root.parent:
+            raise ValueError("Council staging requires a directory outside the repository.")
+        return root.parent
+    return None
 
 
 def run_council(
@@ -734,85 +825,90 @@ def run_council(
     )
     call_provider = invoker or orch_providers.invoke_readonly_provider
 
-    ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+    ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
     session_id = f"{ts}_{_slugify(topic)}"
     session_dir = repo_root / ".agent_runs" / "_council" / session_id
-    session_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="codex_orch_council_", dir=_staging_parent(repo_root)) as tmp_dir:
+        staging_dir = Path(tmp_dir)
+        # Round 1: Blind independent critiques (concurrent across critics)
+        round1_results: dict[str, dict[str, Any]] = {}
+
+        def _run_r1(c: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+            sys_p, user_p = build_round1_prompt(
+                topic=topic,
+                mode=mode,
+                pitch=pitch,
+                evidence=evidence,
+                role=c["role"],
+                north_star=north_star,
+            )
+            res = call_provider(
+                provider=c["provider"],
+                prompt_text=user_p,
+                cwd=repo_root,
+                cfg=cfg,
+                model=c.get("model"),
+                effort=c.get("effort"),
+                system_prompt=sys_p,
+                timeout=eff_timeout,
+                artifact_dir=staging_dir,
+                tag=f"r1_{c['id']}",
+            )
+            res = dict(res)
+            res["verdict"] = extract_verdict(str(res.get("text") or ""))
+            if res.get("text"):
+                (staging_dir / f"round1_{c['id']}.md").write_text(
+                    str(res["text"]).strip() + "\n", encoding="utf-8"
+                )
+            return c["id"], res
+
+        max_workers = max(1, min(len(critics), 4))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [pool.submit(_run_r1, c) for c in critics]
+            for fut in as_completed(futs):
+                cid, res = fut.result()
+                round1_results[cid] = res
+
+        ok_r1 = [c for c in critics if (round1_results.get(c["id"]) or {}).get("ok")]
+        round2_results: dict[str, dict[str, Any]] = {}
+        rounds_executed = 1
+        early_stopped = False
+        early_stop_reason: str | None = None
+        status = "COMPLETED"
+
+        if pause_after_r1:
+            status = "PAUSED_AFTER_R1"
+        elif capped_rounds >= 2 and len(ok_r1) >= 2:
+            if early_stop:
+                early_stopped, early_stop_reason = should_early_stop(
+                    round1_results, ok_r1, total_requested=len(critics)
+                )
+            if not early_stopped:
+                rounds_executed = 2
+                round2_results = _run_round2(
+                    repo_root=repo_root,
+                    session_dir=staging_dir,
+                    topic=topic,
+                    mode=mode,
+                    pitch=pitch,
+                    evidence=evidence,
+                    north_star=north_star,
+                    human_steering="",
+                    ok_r1=ok_r1,
+                    round1_results=round1_results,
+                    cfg=cfg,
+                    eff_timeout=eff_timeout,
+                    eff_anon=eff_anon,
+                    call_provider=call_provider,
+                )
+
+        shutil.copytree(staging_dir, session_dir)
 
     (session_dir / "pitch.md").write_text(pitch.strip() + "\n", encoding="utf-8")
     if north_star.strip():
         (session_dir / "north_star.md").write_text(north_star.strip() + "\n", encoding="utf-8")
     if evidence.strip():
         (session_dir / "evidence.md").write_text(evidence.strip() + "\n", encoding="utf-8")
-
-    # Round 1: Blind independent critiques (concurrent across critics)
-    round1_results: dict[str, dict[str, Any]] = {}
-
-    def _run_r1(c: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-        sys_p, user_p = build_round1_prompt(
-            topic=topic,
-            mode=mode,
-            pitch=pitch,
-            evidence=evidence,
-            role=c["role"],
-            north_star=north_star,
-        )
-        res = call_provider(
-            provider=c["provider"],
-            prompt_text=user_p,
-            cwd=repo_root,
-            cfg=cfg,
-            model=c.get("model"),
-            effort=c.get("effort"),
-            system_prompt=sys_p,
-            timeout=eff_timeout,
-            artifact_dir=session_dir,
-            tag=f"r1_{c['id']}",
-        )
-        res = dict(res)
-        res["verdict"] = extract_verdict(str(res.get("text") or ""))
-        if res.get("text"):
-            (session_dir / f"round1_{c['id']}.md").write_text(
-                str(res["text"]).strip() + "\n", encoding="utf-8"
-            )
-        return c["id"], res
-
-    max_workers = max(1, min(len(critics), 4))
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        futs = [pool.submit(_run_r1, c) for c in critics]
-        for fut in as_completed(futs):
-            cid, res = fut.result()
-            round1_results[cid] = res
-
-    ok_r1 = [c for c in critics if (round1_results.get(c["id"]) or {}).get("ok")]
-    round2_results: dict[str, dict[str, Any]] = {}
-    rounds_executed = 1
-    early_stopped = False
-    early_stop_reason: str | None = None
-    status = "COMPLETED"
-
-    if pause_after_r1:
-        status = "PAUSED_AFTER_R1"
-    elif capped_rounds >= 2 and len(ok_r1) >= 2:
-        if early_stop:
-            early_stopped, early_stop_reason = should_early_stop(round1_results, ok_r1)
-        if not early_stopped:
-            rounds_executed = 2
-            round2_results = _run_round2(
-                repo_root=repo_root,
-                session_dir=session_dir,
-                topic=topic,
-                mode=mode,
-                pitch=pitch,
-                north_star=north_star,
-                human_steering="",
-                ok_r1=ok_r1,
-                round1_results=round1_results,
-                cfg=cfg,
-                eff_timeout=eff_timeout,
-                eff_anon=eff_anon,
-                call_provider=call_provider,
-            )
 
     session: dict[str, Any] = {
         "session_id": session_id,
@@ -848,12 +944,19 @@ def continue_council(
     timeout: int | None = None,
     anonymize_peers: bool | None = None,
     save_to: Path | None = None,
+    force: bool = False,
+    no_save: bool = False,
     invoker: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Resume a paused (or Round-1-only) Council session into Round 2 with optional Human Steering."""
+    """Resume a paused Council into Round 2, preserving the Chair's synthesis."""
     session_dir = resolve_council_session_dir(repo_root, session_ref)
     session = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
 
+    if not force and (session.get("status") == "COMPLETED" or (session.get("rounds") or {}).get("round_2")):
+        raise ValueError("Council session already completed. Use --force (force=True) to rerun Round 2.")
+
+    evidence_path = session_dir / "evidence.md"
+    evidence = evidence_path.read_text(encoding="utf-8") if evidence_path.is_file() else ""
     pitch_path = session_dir / "pitch.md"
     if not pitch_path.is_file():
         raise FileNotFoundError(f"Pitch file missing in council session: {session_dir}")
@@ -876,24 +979,28 @@ def continue_council(
     )
     call_provider = invoker or orch_providers.invoke_readonly_provider
 
+    with tempfile.TemporaryDirectory(prefix="codex_orch_council_r2_", dir=_staging_parent(repo_root)) as tmp_dir:
+        staging_dir = Path(tmp_dir)
+        round2_results = _run_round2(
+            repo_root=repo_root,
+            session_dir=staging_dir,
+            topic=str(session["topic"]),
+            mode=str(session["mode"]),
+            pitch=pitch,
+            evidence=evidence,
+            north_star=str(session.get("north_star") or ""),
+            human_steering=steer.strip(),
+            ok_r1=ok_r1,
+            round1_results=round1_results,
+            cfg=cfg,
+            eff_timeout=eff_timeout,
+            eff_anon=eff_anon,
+            call_provider=call_provider,
+        )
+        shutil.copytree(staging_dir, session_dir, dirs_exist_ok=True)
+
     if steer.strip():
         (session_dir / "human_steering.md").write_text(steer.strip() + "\n", encoding="utf-8")
-
-    round2_results = _run_round2(
-        repo_root=repo_root,
-        session_dir=session_dir,
-        topic=str(session["topic"]),
-        mode=str(session["mode"]),
-        pitch=pitch,
-        north_star=str(session.get("north_star") or ""),
-        human_steering=steer.strip(),
-        ok_r1=ok_r1,
-        round1_results=round1_results,
-        cfg=cfg,
-        eff_timeout=eff_timeout,
-        eff_anon=eff_anon,
-        call_provider=call_provider,
-    )
 
     session["human_steering"] = steer.strip()
     session["status"] = "COMPLETED"
@@ -903,4 +1010,4 @@ def continue_council(
     session["continued_at"] = _utc_now_iso()
     session.setdefault("rounds", {})["round_2"] = round2_results
     session["ok"] = any(r.get("ok") for r in round2_results.values())
-    return _persist_session(repo_root, session_dir, session, save_to=save_to)
+    return _persist_session(repo_root, session_dir, session, save_to=save_to, no_save=no_save)
