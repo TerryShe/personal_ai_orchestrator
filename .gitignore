@@ -6,3 +6,6 @@ __pycache__/
 *.swp
 *~
 .agent_runs/
+.worktrees/
+codex-orch.local.toml
+docs/ai-orchestration/
