@@ -253,15 +253,40 @@ def merge_branch_into_base(
     if branch_head.returncode != 0:
         raise RuntimeError(f"Cannot resolve branch '{branch}': {branch_head.stderr.strip()}")
     merged_head = branch_head.stdout.strip()
-    cur = current_branch(repo_root)
-    if cur != base_ref:
+
+    tracked = _run_git(repo_root, ["status", "--porcelain", "--untracked-files=no"])
+    if tracked.returncode != 0:
+        raise RuntimeError(f"Cannot check tracked changes in {repo_root}: {tracked.stderr.strip()}")
+    if tracked.stdout:
+        raise RuntimeError(f"Repository {repo_root} has uncommitted tracked changes. Refusing to merge.")
+
+    untracked = _run_git(repo_root, ["ls-files", "--others", "--exclude-standard", "-z"])
+    if untracked.returncode != 0:
+        raise RuntimeError(f"Cannot list untracked files in {repo_root}: {untracked.stderr.strip()}")
+    incoming = _run_git(repo_root, ["diff", "--name-only", "-z", f"{base_ref}...{merged_head}", "--"])
+    if incoming.returncode != 0:
+        raise RuntimeError(f"Cannot list incoming changes from '{branch}': {incoming.stderr.strip()}")
+    collisions = set(untracked.stdout.split("\0")).intersection(incoming.stdout.split("\0"))
+    collisions.discard("")
+    if collisions:
+        paths = ", ".join(sorted(collisions))
+        raise RuntimeError(f"Untracked files in {repo_root} collide with incoming changes: {paths}. Refusing to merge.")
+
+    orig_branch = current_branch(repo_root)
+    switched_branches = orig_branch != base_ref
+    if switched_branches:
         co = _run_git(repo_root, ["checkout", base_ref])
         if co.returncode != 0:
             raise RuntimeError(f"Failed to checkout {base_ref}: {co.stderr.strip()}")
     mg = _run_git(repo_root, ["merge", "--no-ff", merged_head, "-m", message])
     if mg.returncode != 0:
         _run_git(repo_root, ["merge", "--abort"])
-        raise RuntimeError(f"Merge conflict merging '{branch}' into '{base_ref}': {mg.stderr.strip() or mg.stdout.strip()}")
+        details = mg.stderr.strip() or mg.stdout.strip()
+        if switched_branches and orig_branch and orig_branch != "HEAD":
+            restore = _run_git(repo_root, ["checkout", orig_branch])
+            if restore.returncode != 0:
+                details += f"\nFailed to restore branch '{orig_branch}': {restore.stderr.strip()}"
+        raise RuntimeError(f"Merge conflict merging '{branch}' into '{base_ref}': {details}")
     sha = _run_git(repo_root, ["rev-parse", "--short", "HEAD"]).stdout.strip()
     return {"merged_branch": branch, "into": base_ref, "commit": sha, "merged_head": merged_head}
 

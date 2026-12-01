@@ -195,6 +195,14 @@ def resolve_council_mode(explicit_mode: str | None, cfg: dict[str, Any]) -> str:
     return PROFILE_DEFAULT_COUNCIL_MODE.get(profile, "decision")
 
 
+def resolve_max_rounds(cfg: dict[str, Any]) -> int:
+    """Resolve the configured round limit within the council protocol's hard cap."""
+    value = (cfg.get("council") or {}).get("max_rounds")
+    if value is None or value == "":
+        return MAX_COUNCIL_ROUNDS
+    return max(1, min(int(value), MAX_COUNCIL_ROUNDS))
+
+
 def extract_verdict(text: str) -> str:
     """Extract normalized verdict token (`GO`/`PIVOT`/`KILL`/`NEED_INFO`) from critique text."""
     if not text:
@@ -816,7 +824,7 @@ def run_council(
     if mode not in VALID_COUNCIL_MODES:
         raise ValueError(f"Unsupported council mode '{mode}'. Expected one of {VALID_COUNCIL_MODES}.")
     council_cfg = cfg.get("council") or {}
-    capped_rounds = max(1, min(int(rounds), MAX_COUNCIL_ROUNDS))
+    capped_rounds = max(1, min(int(rounds), resolve_max_rounds(cfg)))
     eff_timeout = int(timeout or council_cfg.get("timeout") or 300)
     eff_anon = (
         bool(anonymize_peers)

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Global, zero-dependency orchestrator CLI (`v1.2.0`) for driving local Codex CLI.
+"""Global, zero-dependency orchestrator CLI (`v1.6.0`) for driving local Codex CLI.
 
 Subcommands:
   - init:       Bootstrap dual-AI governance docs, `GEMINI.md`, `codex-orch.toml` & `.gitignore`.
-  - new-task:   Scaffold a per-task record under `<repo>/docs/tasks/<TICKET>-<slug>.md`.
+  - new-task:   Scaffold `<TICKET>-<slug>.md` in the configured tasks directory
+                (default `<repo>/docs/ai-orchestration/tasks/`).
   - worktree:   Manage isolated per-ticket git worktrees (`create`, `list`, `remove`).
   - run:        Start a Codex task thread (`--tier`, `--worktree`, `--image`, `--verify`, `--checkpoint`).
   - resume:     Resume an existing Codex thread with review feedback (and optional screenshots).
@@ -43,6 +44,7 @@ import orch_worktree
 SKILL_ROOT = _SCRIPTS_DIR.parent
 RESOURCES_DIR = SKILL_ROOT / "resources"
 DEFAULT_MODELS_CACHE = Path("~/.codex/models_cache.json").expanduser()
+CLI_VERSION = "1.6.0"
 
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra")
 TIER_PRESETS: dict[str, tuple[str, str]] = {
@@ -78,35 +80,54 @@ def resolve_model_and_effort(
     return model or preset_model, effort or preset_effort
 
 
+def build_escalation_ladder(
+    presets: dict[str, tuple[str, str]] | None = None,
+) -> tuple[tuple[str, str, str], ...]:
+    """Build the tier ladder and add higher efforts for the configured hard model."""
+    if not presets:
+        return ESCALATION_LADDER
+
+    ladder = [(tier, *(presets.get(tier) or TIER_PRESETS[tier])) for tier in ("simple", "medium", "hard")]
+    _, hard_model, hard_effort = ladder[-1]
+    if hard_effort in EFFORT_LEVELS:
+        higher_efforts = EFFORT_LEVELS[EFFORT_LEVELS.index(hard_effort) + 1:]
+        ladder.extend(("hard", hard_model, effort) for effort in higher_efforts)
+    return tuple(ladder)
+
+
 def next_escalation_step(
     tier: str | None,
     model: str | None,
     effort: str | None,
     steps: int = 1,
+    presets: dict[str, tuple[str, str]] | None = None,
 ) -> tuple[str, str, str, bool]:
-    """Return `(next_tier, next_model, next_effort, at_ceiling)` on ESCALATION_LADDER."""
+    """Return `(next_tier, next_model, next_effort, at_ceiling)` on the active ladder."""
+    ladder = build_escalation_ladder(presets)
     step_delta = max(1, steps)
     idx: int | None = None
 
     if model and effort:
-        for i, (_, m, e) in enumerate(ESCALATION_LADDER):
-            if m == model and e == effort:
+        for i, (t, m, e) in enumerate(ladder):
+            if (m, e) == (model, effort) and (idx is None or t == tier):
                 idx = i
-                break
+                if t == tier:
+                    break
 
     if idx is None and tier:
-        for i, (t, _, _) in enumerate(ESCALATION_LADDER):
+        for i, (t, _, _) in enumerate(ladder):
             if t == tier:
                 idx = i
                 break
 
     if idx is None:
-        target_idx = min(len(ESCALATION_LADDER) - 1, 2 + (step_delta - 1))
+        hard_idx = next((i for i, (t, _, _) in enumerate(ladder) if t == "hard"), min(2, len(ladder) - 1))
+        target_idx = hard_idx + step_delta - 1
     else:
-        target_idx = min(len(ESCALATION_LADDER) - 1, idx + step_delta)
+        target_idx = idx + step_delta
 
-    at_ceiling = idx == len(ESCALATION_LADDER) - 1
-    nt, nm, ne = ESCALATION_LADDER[target_idx]
+    at_ceiling = idx == len(ladder) - 1
+    nt, nm, ne = ladder[min(len(ladder) - 1, target_idx)]
     return nt, nm, ne, at_ceiling
 
 
@@ -224,7 +245,7 @@ def probe_codex_quota(codex_bin: str = "codex", timeout: float = 6.0) -> dict[st
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
-                "params": {"clientInfo": {"name": "codex-orch", "version": "1.2.0"}},
+                "params": {"clientInfo": {"name": "codex-orch", "version": CLI_VERSION}},
             }
         )
         read_response(1)
@@ -680,6 +701,8 @@ def _resolve_exec_cwd(
     branch_arg: str | None = None,
     base_ref_arg: str | None = None,
 ) -> tuple[Path, dict[str, Any] | None]:
+    if use_worktree_arg is False:
+        return repo_root, None
     if cd_arg:
         return Path(cd_arg).expanduser().resolve(), None
 
@@ -708,7 +731,7 @@ def run_codex(args: argparse.Namespace) -> int:
         ticket=args.ticket,
         cfg=cfg,
         cd_arg=args.cd,
-        use_worktree_arg=True if args.worktree else None,
+        use_worktree_arg=args.worktree,
         branch_arg=getattr(args, "branch", None),
         base_ref_arg=getattr(args, "base_ref", None),
     )
@@ -719,9 +742,9 @@ def run_codex(args: argparse.Namespace) -> int:
     )
     sandbox = args.sandbox or str(defaults.get("sandbox") or "workspace-write")
     timeout = args.timeout if args.timeout is not None else int(defaults.get("timeout") or 900)
-    verify = bool(args.verify or defaults.get("verify", False))
-    checkpoint = bool(args.checkpoint or defaults.get("checkpoint", False))
-    quota_guard = bool(args.quota_guard or defaults.get("quota_guard", False))
+    verify = args.verify if args.verify is not None else bool(defaults.get("verify", False))
+    checkpoint = args.checkpoint if args.checkpoint is not None else bool(defaults.get("checkpoint", False))
+    quota_guard = args.quota_guard if args.quota_guard is not None else bool(defaults.get("quota_guard", False))
     threshold = (
         args.quota_warn_threshold
         if args.quota_warn_threshold is not None
@@ -770,6 +793,7 @@ def plan_escalation(
     runs_dir: Path,
     steps: int = 1,
     force_fresh_thread: bool = False,
+    presets: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     runs = _load_ticket_runs(ticket, runs_dir)
     if not runs:
@@ -789,7 +813,7 @@ def plan_escalation(
             break
 
     next_tier, next_model, next_effort, at_ceiling = next_escalation_step(
-        prev_tier, prev_model, prev_effort, steps=steps
+        prev_tier, prev_model, prev_effort, steps=steps, presets=presets
     )
     doom_loop = consecutive_failures >= 2
     use_fresh = force_fresh_thread or doom_loop or not prev_thread
@@ -831,6 +855,7 @@ def cmd_escalate(args: argparse.Namespace) -> int:
             runs_dir=runs_dir,
             steps=args.steps,
             force_fresh_thread=args.fresh_thread,
+            presets=orch_config.get_tier_presets(cfg),
         )
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -845,15 +870,15 @@ def cmd_escalate(args: argparse.Namespace) -> int:
         ticket=args.ticket,
         cfg=cfg,
         cd_arg=args.cd,
-        use_worktree_arg=True if args.worktree else None,
+        use_worktree_arg=args.worktree,
     )
     prompt_text = read_prompt(args.prompt, args.prompt_file, base_dir=repo_root)
     target = plan["target"]
     sandbox = args.sandbox or str(defaults.get("sandbox") or "workspace-write")
     timeout = args.timeout if args.timeout is not None else int(defaults.get("timeout") or 900)
-    verify = bool(args.verify or defaults.get("verify", False))
-    checkpoint = bool(args.checkpoint or defaults.get("checkpoint", False))
-    quota_guard = bool(args.quota_guard or defaults.get("quota_guard", False))
+    verify = args.verify if args.verify is not None else bool(defaults.get("verify", False))
+    checkpoint = args.checkpoint if args.checkpoint is not None else bool(defaults.get("checkpoint", False))
+    quota_guard = args.quota_guard if args.quota_guard is not None else bool(defaults.get("quota_guard", False))
     threshold = (
         args.quota_warn_threshold
         if args.quota_warn_threshold is not None
@@ -1524,7 +1549,7 @@ def _apply_gemini_rule(
             re.escape(GEMINI_RULE_START) + r".*?" + re.escape(GEMINI_RULE_END),
             re.DOTALL,
         )
-        replaced = pattern.sub(rule_block, existing, count=1)
+        replaced = pattern.sub(lambda _: rule_block, existing, count=1)
         dest.write_text(replaced, encoding="utf-8")
         updated.append("GEMINI.md")
         return created, updated, skipped
@@ -1575,6 +1600,9 @@ def init_repo(
         created.append(".gitignore")
 
     existing_cfg = orch_config.load_project_config(repo_root)
+    cfg_dest = repo_root / "codex-orch.toml"
+    keep_config = cfg_dest.exists() and not force
+    effective_profile = orch_config.get_project_profile(existing_cfg) if keep_config else profile
     eff_docs_dir = (
         docs_dir.strip().rstrip("/")
         if (docs_dir and docs_dir.strip())
@@ -1582,17 +1610,16 @@ def init_repo(
     ) or orch_config.DEFAULT_DOCS_DIR
 
     if enable_default_rule:
-        c, u, s = _apply_gemini_rule(repo_root, force=force, profile=profile, docs_dir=eff_docs_dir)
+        c, u, s = _apply_gemini_rule(repo_root, force=force, profile=effective_profile, docs_dir=eff_docs_dir)
         created.extend(c)
         updated.extend(u)
         skipped.extend(s)
 
-    cfg_dest = repo_root / "codex-orch.toml"
-    if cfg_dest.exists() and not force:
+    if keep_config:
         skipped.append("codex-orch.toml")
     else:
         cfg_text = (RESOURCES_DIR / "CONFIG_TEMPLATE.toml").read_text(encoding="utf-8")
-        cfg_text = cfg_text.replace('profile = "engineering"', f'profile = "{profile}"', 1)
+        cfg_text = cfg_text.replace('profile = "engineering"', f'profile = "{effective_profile}"', 1)
         cfg_text = cfg_text.replace(
             f'docs_dir = "{orch_config.DEFAULT_DOCS_DIR}"',
             f'docs_dir = "{eff_docs_dir}"',
@@ -1602,7 +1629,7 @@ def init_repo(
         created.append("codex-orch.toml")
 
     file_map: dict[str, Path] = {}
-    if profile in ("engineering", "hybrid"):
+    if effective_profile in ("engineering", "hybrid"):
         file_map.update(
             {
                 f"{eff_docs_dir}/tasks/TEMPLATE.md": RESOURCES_DIR / "TASK_TEMPLATE.md",
@@ -1610,7 +1637,7 @@ def init_repo(
                 f"{eff_docs_dir}/REVIEW_LOG.md": RESOURCES_DIR / "REVIEW_LOG_TEMPLATE.md",
             }
         )
-    if profile in ("research", "hybrid"):
+    if effective_profile in ("research", "hybrid"):
         file_map[f"{eff_docs_dir}/council/IDEA_TEMPLATE.md"] = RESOURCES_DIR / "IDEA_TEMPLATE.md"
 
     for rel_dest, src in file_map.items():
@@ -1622,14 +1649,20 @@ def init_repo(
         dest.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
         created.append(rel_dest)
 
-    return {
+    result = {
         "repo_root": str(repo_root),
-        "profile": profile,
+        "profile": effective_profile,
         "docs_dir": eff_docs_dir,
         "created": created,
         "updated": updated,
         "skipped": skipped,
     }
+    if profile != effective_profile:
+        result["profile_warning"] = (
+            f"Kept profile '{effective_profile}' from existing codex-orch.toml. "
+            f"Use --force to switch to '{profile}'."
+        )
+    return result
 
 
 def cmd_init(args: argparse.Namespace) -> int:
@@ -1722,6 +1755,8 @@ def cmd_council(args: argparse.Namespace) -> int:
 
     council_cfg = cfg.get("council") or {}
     try:
+        rounds = args.rounds if args.rounds is not None else 1
+        capped_rounds = max(1, min(rounds, orch_council.resolve_max_rounds(cfg)))
         mode = orch_council.resolve_council_mode(args.council_mode, cfg)
         pitch_text = read_prompt(args.pitch, args.pitch_file, base_dir=repo_root)
         critics = orch_council.resolve_critics(
@@ -1742,8 +1777,6 @@ def cmd_council(args: argparse.Namespace) -> int:
         evidence_blocks.append(f"### Source: `{raw_ev}`\n{ev_path.read_text(encoding='utf-8').strip()}")
     evidence_text = "\n\n".join(evidence_blocks)
 
-    rounds = args.rounds if args.rounds is not None else 1
-    capped_rounds = max(1, min(rounds, orch_council.MAX_COUNCIL_ROUNDS))
     anonymize = not args.no_anonymize if args.no_anonymize else bool(council_cfg.get("anonymize_peers", True))
     north_star = str(args.north_star or "").strip()
     early_stop = not args.no_early_stop
@@ -1788,6 +1821,14 @@ def cmd_council(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+
+    if not args.skip_preflight:
+        for c in critics:
+            if c["provider"] == "codex":
+                ok, err = validate_model_and_effort(c.get("model"), c.get("effort"))
+                if not ok:
+                    print(f"Council preflight error: {err}", file=sys.stderr)
+                    return 2
 
     session = orch_council.run_council(
         repo_root=repo_root,
@@ -1895,12 +1936,14 @@ def _add_exec_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--cd", help="Working directory override (defaults to repo or ticket worktree)")
     parser.add_argument(
         "--worktree",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Run inside an isolated git worktree under `.worktrees/<TICKET>`",
     )
     parser.add_argument(
         "--verify",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Run configured `[gates]` deterministically (0 LLM tokens) after Codex completes",
     )
     parser.add_argument(
@@ -1911,7 +1954,8 @@ def _add_exec_common_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--checkpoint",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Create a `wip(<TICKET>)` rollback commit on the feature branch after the run",
     )
     parser.add_argument("--timeout", type=int, help="Timeout in seconds (default: 900)")
@@ -1922,8 +1966,9 @@ def _add_exec_common_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--quota-guard",
-        action="store_true",
-        help="Check Codex quota first; abort if 0% and cap max/ultra -> xhigh below threshold",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Abort when Codex quota is exhausted and cap max/ultra to xhigh below the threshold",
     )
     parser.add_argument(
         "--quota-warn-threshold",
@@ -1935,7 +1980,7 @@ def _add_exec_common_args(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="codex-orch",
-        description="Global orchestrator CLI (v1.6.0) for adaptive multi-AI engineering, research & decision workflows.",
+        description=f"Global orchestrator CLI (v{CLI_VERSION}) for adaptive multi-AI engineering, research & decision workflows.",
     )
     sub = parser.add_subparsers(dest="mode", required=True)
 
@@ -2045,6 +2090,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_cn.add_argument("--repo", help="Target repository root")
     p_cn.add_argument("--force", action="store_true", help="Allow continuing a completed session")
     p_cn.add_argument("--dry-run", action="store_true", help="Preview council panel without calling models")
+    p_cn.add_argument(
+        "--skip-preflight",
+        action="store_true",
+        help="Skip validating Codex critic model/effort against ~/.codex/models_cache.json",
+    )
     p_cn.add_argument("--format", default="markdown", choices=["markdown", "json"])
 
     p_wt = sub.add_parser("worktree", help="Manage isolated per-ticket git worktrees")

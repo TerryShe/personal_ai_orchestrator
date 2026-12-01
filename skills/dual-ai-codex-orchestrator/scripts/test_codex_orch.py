@@ -1169,5 +1169,275 @@ class SkillContractTests(unittest.TestCase):
         self.assertIn("scratch directory", council)
 
 
+class ConfigConsistencyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.config_path = self.root / "codex-orch.toml"
+        self.parser = codex_orch.build_parser()
+
+    def _run_args(self, command: str, *options: str):
+        return self.parser.parse_args([
+            command, "--repo", str(self.root), "--ticket", "T1", "--prompt", "review", *options,
+        ])
+
+    def _write_prior_run(self, tier: str, model: str, effort: str) -> Path:
+        runs_dir = self.root / ".agent_runs"
+        run = runs_dir / "T1" / "run_01"
+        run.mkdir(parents=True)
+        (run / "summary.json").write_text(
+            json.dumps({"tier": tier, "model": model, "effort": effort, "thread_id": "prior", "exit_code": 0}),
+            encoding="utf-8",
+        )
+        return runs_dir
+
+    def test_configured_tiers_drive_escalation_and_preview(self) -> None:
+        self.config_path.write_text(
+            '[tiers.simple]\nmodel = "custom-sol"\neffort = "low"\n'
+            '[tiers.medium]\nmodel = "custom-astra"\neffort = "high"\n'
+            '[tiers.hard]\nmodel = "custom-astra"\neffort = "high"\n',
+            encoding="utf-8",
+        )
+        presets = orch_config.get_tier_presets(orch_config.load_project_config(self.root))
+        self.assertEqual(
+            codex_orch.build_escalation_ladder(presets),
+            (
+                ("simple", "custom-sol", "low"),
+                ("medium", "custom-astra", "high"),
+                ("hard", "custom-astra", "high"),
+                ("hard", "custom-astra", "xhigh"),
+                ("hard", "custom-astra", "max"),
+                ("hard", "custom-astra", "ultra"),
+            ),
+        )
+        for defaults in (None, {}, codex_orch.TIER_PRESETS):
+            self.assertEqual(codex_orch.build_escalation_ladder(defaults), codex_orch.ESCALATION_LADDER)
+        partial = codex_orch.build_escalation_ladder({"hard": ("custom-astra", "max")})
+        self.assertEqual(partial[:2], codex_orch.ESCALATION_LADDER[:2])
+        self.assertEqual(partial[2:], (("hard", "custom-astra", "max"), ("hard", "custom-astra", "ultra")))
+
+        self.assertEqual(
+            codex_orch.next_escalation_step(None, "old-model", "low", presets=presets),
+            ("hard", "custom-astra", "high", False),
+        )
+        self.assertEqual(
+            codex_orch.next_escalation_step("hard", "custom-astra", "high", presets=presets),
+            ("hard", "custom-astra", "xhigh", False),
+        )
+        runs_dir = self._write_prior_run("hard", "custom-astra", "high")
+        plan = codex_orch.plan_escalation("T1", runs_dir, presets=presets)
+        self.assertEqual(plan["target"], {
+            "tier": "hard", "model": "custom-astra", "effort": "xhigh", "at_ceiling": False,
+        })
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(codex_orch.cmd_escalate(self._run_args("escalate", "--dry-run")), 0)
+        self.assertEqual(json.loads(output.getvalue()), plan)
+
+    def test_council_round_limit_matches_preview(self) -> None:
+        self.assertEqual(orch_council.resolve_max_rounds({}), 2)
+        self.assertEqual(orch_council.resolve_max_rounds({"council": {"max_rounds": ""}}), 2)
+        self.assertEqual(orch_council.resolve_max_rounds({"council": {"max_rounds": 0}}), 1)
+        for limit, requested, expected in ((1, 2, 1), (99, 99, 2)):
+            with self.subTest(limit=limit):
+                self.config_path.write_text(f"[council]\nmax_rounds = {limit}\n", encoding="utf-8")
+                cfg = orch_config.load_project_config(self.root)
+                critics = orch_council.resolve_critics("codex:architect,codex:premortem", cfg)
+                invoker = Mock(return_value={"ok": True, "text": "Verdict: NEED_INFO"})
+                session = orch_council.run_council(
+                    repo_root=self.root, topic="review", pitch="proposal", cfg=cfg, critics=critics,
+                    rounds=requested, early_stop=False, invoker=invoker,
+                )
+                self.assertEqual(session["rounds_executed"], expected)
+                self.assertEqual(invoker.call_count, expected * len(critics))
+                args = self.parser.parse_args([
+                    "council", "--repo", str(self.root), "--topic", "review", "--pitch", "proposal",
+                    "--rounds", str(requested), "--dry-run",
+                ])
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(codex_orch.cmd_council(args), 0)
+                self.assertEqual(json.loads(output.getvalue())["rounds"], expected)
+
+    def _git(self, *args: str) -> str:
+        result = subprocess.run(
+            ["git", *args], cwd=self.root, check=True, capture_output=True, text=True,
+        )
+        return result.stdout.strip()
+
+    def _prepare_merge(self, filename: str) -> Path:
+        _init_git_repo(self.root)
+        cfg = orch_config.load_project_config(self.root)
+        worktree = orch_worktree.ensure_worktree(self.root, "T1", cfg)
+        path = Path(worktree["worktree_path"])
+        (path / filename).write_text("incoming change\n", encoding="utf-8")
+        self._git("-C", str(path), "add", "--", filename)
+        self._git("-C", str(path), "commit", "-qm", "incoming change")
+        self._git("checkout", "-qb", "original")
+        return path
+
+    def _merge(self, worktree: Path) -> dict:
+        return orch_worktree.merge_branch_into_base(
+            self.root, "feat/t1", "main", "merge T1", worktree_path=worktree,
+        )
+
+    def test_merge_rejects_staged_and_unstaged_changes_before_checkout(self) -> None:
+        worktree = self._prepare_merge("incoming.txt")
+        readme = self.root / "README.md"
+        readme.write_text("local edit\n", encoding="utf-8")
+        for staged in (False, True):
+            with self.subTest(staged=staged):
+                if staged:
+                    self._git("add", "README.md")
+                with self.assertRaisesRegex(RuntimeError, "uncommitted tracked changes"):
+                    self._merge(worktree)
+                self.assertEqual(orch_worktree.current_branch(self.root), "original")
+                self.assertEqual(readme.read_text(encoding="utf-8"), "local edit\n")
+
+    def test_merge_rejects_colliding_untracked_file_before_checkout(self) -> None:
+        filename = "incoming data Δ.txt"
+        worktree = self._prepare_merge(filename)
+        untracked = self.root / filename
+        untracked.write_text("local data\n", encoding="utf-8")
+        with self.assertRaises(RuntimeError) as err:
+            self._merge(worktree)
+        self.assertIn("Untracked files", str(err.exception))
+        self.assertIn(filename, str(err.exception))
+        self.assertEqual(orch_worktree.current_branch(self.root), "original")
+        self.assertEqual(untracked.read_text(encoding="utf-8"), "local data\n")
+
+    def test_merge_conflict_restores_original_branch(self) -> None:
+        worktree = self._prepare_merge("README.md")
+        original_head = self._git("rev-parse", "HEAD")
+        self._git("checkout", "-q", "main")
+        readme = self.root / "README.md"
+        readme.write_text("conflicting base change\n", encoding="utf-8")
+        self._git("commit", "-qam", "base change")
+        base_head = self._git("rev-parse", "HEAD")
+        self._git("checkout", "-q", "original")
+        with self.assertRaisesRegex(RuntimeError, "Merge conflict"):
+            self._merge(worktree)
+        self.assertEqual(orch_worktree.current_branch(self.root), "original")
+        self.assertEqual(self._git("rev-parse", "HEAD"), original_head)
+        self.assertEqual(self._git("rev-parse", "main"), base_head)
+        self.assertEqual(readme.read_text(encoding="utf-8"), "# test\n")
+        self.assertEqual(self._git("status", "--porcelain", "--untracked-files=no"), "")
+        self.assertFalse((self.root / ".git" / "MERGE_HEAD").exists())
+
+    def test_merge_permits_unrelated_untracked_file(self) -> None:
+        worktree = self._prepare_merge("incoming.txt")
+        dag_file = self.root / "dag.toml"
+        dag_file.write_text('name = "local plan"\n', encoding="utf-8")
+        merged = self._merge(worktree)
+        self.assertEqual(orch_worktree.current_branch(self.root), "main")
+        self.assertTrue(orch_worktree.is_ancestor(self.root, merged["merged_head"]))
+        self.assertEqual((self.root / "incoming.txt").read_text(encoding="utf-8"), "incoming change\n")
+        self.assertEqual(dag_file.read_text(encoding="utf-8"), 'name = "local plan"\n')
+
+    def test_force_replacement_keeps_gemini_rule_backslashes_literal(self) -> None:
+        docs_dir = r"docs\1\n_orch"
+        rule_file = self.root / "GEMINI.md"
+        prefix, suffix = "# My rules\n\n", "\n\nKeep this footer.\n"
+        rule_file.write_text(
+            f"{prefix}{codex_orch.GEMINI_RULE_START}\nOld rule\n{codex_orch.GEMINI_RULE_END}{suffix}",
+            encoding="utf-8",
+        )
+        _, updated, _ = codex_orch._apply_gemini_rule(self.root, force=True, docs_dir=docs_dir)
+        template = (codex_orch.RESOURCES_DIR / "GEMINI_RULE_TEMPLATE.md").read_text(encoding="utf-8").strip()
+        expected = template.replace(orch_config.DEFAULT_DOCS_DIR, docs_dir)
+        self.assertEqual(updated, ["GEMINI.md"])
+        self.assertEqual(rule_file.read_text(encoding="utf-8"), f"{prefix}{expected}{suffix}")
+
+    def test_init_uses_retained_profile_until_force_switch(self) -> None:
+        codex_orch.init_repo(self.root, profile="engineering")
+        existing_config = self.config_path.read_bytes()
+        rule_file = self.root / "GEMINI.md"
+        engineering_rule = rule_file.read_bytes()
+        docs_dir = self.root / orch_config.DEFAULT_DOCS_DIR
+        idea_template = docs_dir / "council" / "IDEA_TEMPLATE.md"
+        rule_file.unlink()
+        (docs_dir / "BACKLOG.md").unlink()
+
+        result = codex_orch.init_repo(self.root, profile="research")
+        self.assertEqual(result["profile"], "engineering")
+        for text in ("engineering", "codex-orch.toml", "--force"):
+            self.assertIn(text, result["profile_warning"])
+        self.assertEqual(self.config_path.read_bytes(), existing_config)
+        self.assertTrue((docs_dir / "BACKLOG.md").is_file())
+        self.assertFalse(idea_template.exists())
+        self.assertEqual(rule_file.read_bytes(), engineering_rule)
+
+        forced = codex_orch.init_repo(self.root, profile="research", force=True)
+        self.assertEqual(forced["profile"], "research")
+        self.assertNotIn("profile_warning", forced)
+        self.assertEqual(orch_config.get_project_profile(orch_config.load_project_config(self.root)), "research")
+        self.assertTrue(idea_template.is_file())
+        self.assertIn("Project Profile: `research`", rule_file.read_text(encoding="utf-8"))
+
+    def test_negative_exec_flags_override_config_and_existing_worktree(self) -> None:
+        _init_git_repo(self.root)
+        self.config_path.write_text(
+            "[defaults]\nworktree = true\nverify = true\ncheckpoint = true\nquota_guard = true\n",
+            encoding="utf-8",
+        )
+        self._write_prior_run("simple", "gpt-6.2-sol", "xhigh")
+        cfg = orch_config.load_project_config(self.root)
+        worktree = orch_worktree.ensure_worktree(self.root, "T1", cfg)
+        commands = (
+            ("run", codex_orch.run_codex, ()),
+            ("resume", codex_orch.run_codex, ("--thread-id", "prior")),
+            ("escalate", codex_orch.cmd_escalate, ()),
+        )
+        negations = ("--no-worktree", "--no-verify", "--no-checkpoint", "--no-quota-guard")
+        for command, handler, options in commands:
+            for use_defaults in (True, False):
+                with self.subTest(command=command, use_defaults=use_defaults):
+                    flags = () if use_defaults else negations
+                    args = self._run_args(command, *options, *flags)
+                    with patch.object(codex_orch, "_execute_codex", return_value=(0, {})) as execute:
+                        self.assertEqual(handler(args), 0)
+                    execute.assert_called_once()
+                    kwargs = execute.call_args.kwargs
+                    self.assertEqual(kwargs["cwd"], Path(worktree["worktree_path"]) if use_defaults else self.root)
+                    self.assertEqual(kwargs["worktree_info"] is not None, use_defaults)
+                    for flag in ("verify", "checkpoint", "quota_guard"):
+                        self.assertIs(kwargs[flag], use_defaults)
+
+    def test_council_preflight_checks_codex_critics_and_can_be_skipped(self) -> None:
+        self.config_path.write_text("[providers.claude]\nenabled = true\n", encoding="utf-8")
+        cache = self.root / "models_cache.json"
+        cache.write_text(
+            json.dumps({"models": [{"slug": "available", "reasoning_efforts": ["high"]}]}),
+            encoding="utf-8",
+        )
+        args = [
+            "council", "--repo", str(self.root), "--topic", "review", "--pitch", "proposal",
+            "--critics", "claude:reviewer2,codex:architect:available:high,codex:premortem:unavailable:high",
+            "--no-save", "--format", "json",
+        ]
+        validate_model = codex_orch.validate_model_and_effort
+        with (
+            patch.object(
+                codex_orch, "validate_model_and_effort",
+                side_effect=lambda model, effort: validate_model(model, effort, cache),
+            ) as validate,
+            patch.object(
+                orch_providers, "invoke_readonly_provider", return_value={"ok": True, "text": "Verdict: GO"},
+            ) as invoke,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()) as error,
+        ):
+            self.assertEqual(codex_orch.cmd_council(self.parser.parse_args([*args, "--dry-run"])), 0)
+            validate.assert_not_called()
+            self.assertEqual(codex_orch.cmd_council(self.parser.parse_args(args)), 2)
+            self.assertIn("Council preflight error: Model 'unavailable' not found", error.getvalue())
+            self.assertEqual(
+                [call.args for call in validate.call_args_list], [("available", "high"), ("unavailable", "high")],
+            )
+            invoke.assert_not_called()
+
+            validate.reset_mock()
+            self.assertEqual(codex_orch.cmd_council(self.parser.parse_args([*args, "--skip-preflight"])), 0)
+            validate.assert_not_called()
+            self.assertEqual(invoke.call_count, 3)
+
+
 if __name__ == "__main__":
     unittest.main()
