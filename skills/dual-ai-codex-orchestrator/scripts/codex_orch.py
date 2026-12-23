@@ -603,15 +603,16 @@ def _execute_codex(
 
     cfg_codex_bin = str(((cfg.get("providers") or {}).get("codex") or {}).get("bin") or "codex")
     resolved_codex_bin = orch_providers.resolve_provider_binary("codex", cfg_codex_bin)
-    if resolved_codex_bin is None:
+    if resolved_codex_bin is None and not skip_preflight:
         err_msg = f"Codex CLI '{cfg_codex_bin}' not found on PATH or standard install locations."
         print(f"Preflight error: {err_msg}", file=sys.stderr)
         return 127, {"error": err_msg}
+    effective_codex_bin = resolved_codex_bin or cfg_codex_bin
 
     quota_capped = False
     quota_remaining: float | None = None
     if quota_guard:
-        quota = probe_codex_quota(codex_bin=resolved_codex_bin)
+        quota = probe_codex_quota(codex_bin=effective_codex_bin)
         if quota.get("status") in ("ok", "rate_limited"):
             quota_remaining = quota.get("remaining_percent")
             allowed, adjusted_effort, was_capped, warn_msg = apply_quota_guard(
@@ -645,7 +646,7 @@ def _execute_codex(
         effort=effort,
         thread_id=thread_id,
         images=resolved_images,
-        codex_bin=resolved_codex_bin,
+        codex_bin=effective_codex_bin,
     )
 
     env = os.environ.copy()
@@ -674,7 +675,7 @@ def _execute_codex(
             )
             returncode = proc.returncode
         except FileNotFoundError:
-            stderr_fh.write(f"Codex binary not found: {resolved_codex_bin}\n")
+            stderr_fh.write(f"Codex binary not found: {effective_codex_bin}\n")
             returncode = 127
         except subprocess.TimeoutExpired:
             timed_out = True

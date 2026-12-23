@@ -878,8 +878,12 @@ class WorktreeInvariantTests(unittest.TestCase):
             "run", "--repo", str(self.root), "--ticket", "T", "--prompt", "test",
             "--verify", "--skip-preflight",
         ])
-        # Replace only the external model command. Exercise the real gates and Git telemetry.
-        with patch.object(codex_orch, "build_codex_cmd", return_value=[sys.executable, "-c", "pass"]):
+        # Replace only the external model command. Exercise the real gates and Git telemetry
+        # even on headless CI runners where `codex` is not installed (`resolve_provider_binary` -> None).
+        with (
+            patch.object(orch_providers, "resolve_provider_binary", return_value=None),
+            patch.object(codex_orch, "build_codex_cmd", return_value=[sys.executable, "-c", "pass"]),
+        ):
             for cmd, status, passed, rc in [
                 (None, "SKIPPED", None, 0), ("exit 0", "PASS", True, 0), ("exit 1", "FAIL", False, 1),
             ]:

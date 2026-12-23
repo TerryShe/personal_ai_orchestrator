@@ -94,8 +94,15 @@ if (Test-Path -LiteralPath $TargetPluginDir) {
         [System.IO.Directory]::Delete($TargetPluginDir, $false)
     } else {
         $pj = Join-Path $TargetPluginDir "plugin.json"
-        if ((Test-Path -LiteralPath $pj) -and ((Get-Content -LiteralPath $pj -Raw -Encoding UTF8) -match "`"name`"\s*:\s*`"$PluginName`"")) {
-            Remove-Item -LiteralPath $TargetPluginDir -Recurse -Force
+        $isEmptyDir = @(Get-ChildItem -LiteralPath $TargetPluginDir -Force).Count -eq 0
+        $isRecognized = $isEmptyDir -or ((Test-Path -LiteralPath $pj) -and ((Get-Content -LiteralPath $pj -Raw -Encoding UTF8) -match "`"name`"\s*:\s*`"$PluginName`""))
+        if ($isRecognized) {
+            if ($Mode -eq "Link") {
+                Remove-Item -LiteralPath $TargetPluginDir -Recurse -Force
+            } else {
+                # Clean contents in-place so an active Antigravity directory watcher on $TargetPluginDir never fails with IOException
+                Get-ChildItem -LiteralPath $TargetPluginDir -Force | Remove-Item -Recurse -Force
+            }
         } else {
             throw "Refusing to overwrite unrecognized directory: $TargetPluginDir"
         }
