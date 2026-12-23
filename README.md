@@ -55,19 +55,27 @@ flowchart LR
 ## 快速开始（2 分钟上手）
 
 ### 前置条件
-- Linux / macOS，**Python 3.12+**（不需要 `pip install` 任何包）
-- 已安装并登录本机 [OpenAI Codex CLI](https://github.com/openai/codex)（`codex` 在 `PATH` 中）
+- Linux / macOS / **Windows（PowerShell）**，**Python 3.12+**（不需要 `pip install` 任何包）
+- 已安装并登录本机 [OpenAI Codex CLI](https://github.com/openai/codex)（`codex` 在 `PATH` 中，或 Windows 已安装 Codex Desktop / VS Code 插件）
 - Antigravity（插件会自动发现，无需手动配置路径）
 
 ### 第 1 步：克隆并安装
 
 ```bash
+# Linux / macOS（默认软链安装，`git pull` 即自动同步）
 git clone https://github.com/TerryShe/personal_ai_orchestrator.git ~/personal_ai_orchestrator
 cd ~/personal_ai_orchestrator
 ./install.sh
 ```
 
-> 默认采用**软链安装**：以后你在任意电脑执行 `git pull`，Antigravity 插件和全局 `codex-orch` 命令都会自动更新。
+```powershell
+# Windows（PowerShell：自动安装插件、`codex-orch.cmd`、原生 `codex.exe` 动态垫片并写入 User PATH）
+git clone https://github.com/TerryShe/personal_ai_orchestrator.git
+cd personal_ai_orchestrator
+.\install.ps1
+```
+
+> Linux / macOS 默认采用**软链安装**（`git pull` 即自动生效）；Windows 默认采用**复制模式**（兼容 Antigravity Windows 插件扫描器跳过 NTFS Junction 的特性，更新后重跑一次 `.\install.ps1` 即可）。
 
 检查环境是否就绪：
 
@@ -133,9 +141,12 @@ Council **不限于科研**，覆盖 4 类“做错返工成本高”的高频�
 
 > **你只需要说**：“我想把本地存储从 JSON 换成 SQLite，但不确定复杂度值不值，帮我开个 Council 评估一下。”（或提出科研 Idea / 甩出疑难 Bug 日志）
 
-**你会拿到一份专门给人类阅读的《Council 会议纪要》（`council_minutes.md`）**：
+**`v1.7.0`“轻协议、重推理（Thin Protocol, Thick Reasoning）”设计亮点**：
+- **真·异构双核盲审（`--chair-stance-file`）**：即使本机尚未安装 `claude` CLI，Antigravity（Gemini）也会在调用外部模型**之前**先落盘自己的独立盲审结论（`Peer A`），再并发调用 1 席高强度 `codex`（`Peer B`）独立盲审——杜绝“同一模型套多个人设左右互搏”，用一半的调用成本实现真正的跨家族异构碰撞（若双方盲审一致 `GO/KILL` 则第 1 轮后直接早停；若有分歧则第 2 轮交叉质询）。
+- **解除基模推理束缚**：无任何人为字数上限（移除旧版 700 词封顶），5 轴变为弹性诊断透镜（无风险维度一行略过，集中全部算力深挖 1–3 个致命根因并要求进只读仓库核查真实源码/日志），同时要求指出重大缺陷时给出**能保住 North Star 的建设性重构方案（Constructive Salvage）**，防止“为了挑刺而挑刺”。
+- **分级输出免除仪式税（`--brief` vs `full`）**：中等技术取舍或卡壳排障传 `--brief` 直接输出 3 段式《异构盲审简报》；仅在科研立项与不可逆架构决策时输出完整 7 段式《Council 会议纪要》（含 Drift Check、Mermaid 全景图、争论矩阵、少数派保留报告与 Revisit Triggers）。
 1. **核心目标锚点、Steelman 核对与防跑偏检查（Drift Check）**：把你的原始目标（`--north-star`）写死在顶部；强制每个审稿人先用 2–3 句 **Steelman（最强善意复述）**证明“没理解错、没打稻草人”再开批，并支持 `premortem`（事前验尸）视角与 **Round 1 结束暂停 + 人类中途插话纠偏**（`--pause-after-r1` / `--continue-session latest --steer`）。
-2. **30 秒决策摘要 + 5 秒 Mermaid 辩论全景图**：各方结论速览表（清晰标出所用模型、思考强度 `effort` 与耗时）+ 主席一句话建议 + 一眼看全局的争论关系图；支持按议题分量动态选档（`research` 科研立项默认 `hard`：`gpt-6.2-astra · xhigh`，常规评审默认 `medium`：`gpt-6.2-astra · high`，也支持 `--tier simple|medium|hard` 与 `--effort max|ultra`）；如果 Round 1 各方结论已强一致，还会**自动早停**跳过 Round 2，省额度又防强行吹毛求疵。
+2. **30 秒决策摘要 + 5 秒 Mermaid 辩论全景图**：各方结论速览表（清晰标出所用模型、思考强度 `effort` 与耗时）+ 主席一句话建议 + 一眼看全局的争论关系图；支持按议题分量动态选档并自动解析本地最新 Astra 版本（`research` 科研立项默认 `hard`：`gpt-6.3-astra · xhigh`，常规评审默认 `medium`：`gpt-6.3-astra · high`，也支持 `--tier simple|medium|hard` 与 `--effort max|ultra|persistent`）；如果 Round 1 各方结论已强一致，还会**自动早停**跳过 Round 2，省额度又防强行吹毛求疵。
 3. **核心关注点与争论焦点矩阵**：一张表摊开“大家在吵什么、各自论据是什么、哪里已达成共识、哪里仍有尖锐分歧”。
 4. **未被反驳的少数派保留意见（Minority Report）**：严禁按票数淹没少数派有效警告，防止“共识坍塌”。
 5. **立场演变与防奉承审计**（2 轮乱序匿名辩论时）：记录谁坚持了立场、谁因具体证据改口，无依据迎合直接标红预警。
@@ -148,10 +159,10 @@ Council **不限于科研**，覆盖 4 类“做错返工成本高”的高频�
 > **你只需要说**：“帮我实现用户认证模块，包含 JWT 刷新和单元测试。”
 
 **系统会自动帮你做**：
-1. **自动评估难度并选档**，省额度又不降质量：
-   - 简单改动（1–3 个文件 / 小修小补）→ `simple`（`gpt-6.2-sol · xhigh`）
-   - 常规功能（单子系统 / 接口 / UI）→ `medium`（`gpt-6.2-astra · high`）
-   - 高难攻坚（并发 / 安全 / 复杂排障）→ `hard`（`gpt-6.2-astra · xhigh / max / ultra`）
+1. **自动评估难度并动态解析最新模型**，省额度又不滞后于新基模：
+   - 简单改动（1–3 个文件 / 小修小补）→ `simple`（`auto-sol`，当前 `gpt-6.2-sol · xhigh`）
+   - 常规功能（单子系统 / 接口 / UI）→ `medium`（`auto-astra`，自动解析最新旗舰，当前 `gpt-6.3-astra · high`）
+   - 高难攻坚（并发 / 安全 / 复杂排障）→ `hard`（`auto-astra`，当前 `gpt-6.3-astra · xhigh / max / ultra / persistent`）
 2. **Git Worktree 物理隔离**：在 `.worktrees/<TICKET>` 独立目录里让 Codex 写代码，你的主工作区稳稳停留在 `main`，开多个窗口也不会互相覆盖。
 3. **0-Token 门禁 + 独立审查**：代码写完先自动跑你在 `codex-orch.toml` 里配好的 `lint / test / build`（不花大模型 Token），再由 Antigravity 逐行审 `git diff`，工程项目拦截“删测试/改弱断言”，科研项目重点查“固定种子/零数据泄露/未篡改评测逻辑”。
 4. **自动检查点与卡壳破局**：每轮改动自动打回滚点；连卡 2 轮解不开时自动升档并换新线程带摘要重排，避免在死胡同空转。
@@ -211,13 +222,18 @@ codex-orch providers
 codex-orch quota
 codex-orch report
 
-# 通用 AI Council（默认自动归档到 docs/ai-orchestration/council/<YYYYMMDD>-<topic>.md；传 --no-save 仅留本地临时日志）
+# 推荐：异构双核盲审（Antigravity 先落盘盲审意见 + 1 席 Codex 独立盲审，一致自动早停，分歧自动进入 R2）
 codex-orch council --topic storage-tradeoff \
   --mode architecture \
   --north-star "单机零运维持久化，读延迟 < 10ms，无需外部数据库服务" \
   --pitch-file pitch.md --evidence-file evidence.md \
-  --critics codex:architect,codex:premortem \
+  --chair-stance-file chair_r1.md \
+  --critics codex:architect \
   --pause-after-r1
+
+# 轻量异构二诊简报（--brief：省去 Mermaid 与长表格，直出核心分歧、建设性修正与最小验证动作）
+codex-orch council --topic cache-race --mode debug --brief \
+  --pitch-file pitch.md --chair-stance-file chair_r1.md --critics codex:debugger
 
 # 看完 Round 1 纪要后中途插话纠偏，再进入 Round 2 乱序匿名交叉质询（自动原地更新同一份归档纪要）
 codex-orch council --continue-session latest \
@@ -274,19 +290,20 @@ lint = "ruff check src tests"
 test = "pytest -q"
 
 [tiers.simple]
-model = "gpt-6.2-sol"
+model = "auto-sol"        # 自动解析 ~/.codex/models_cache.json 最新 gpt-*-sol（如 gpt-6.2-sol）
 effort = "xhigh"
 
 [tiers.medium]
-model = "gpt-6.2-astra"
+model = "auto-astra"      # 自动解析 ~/.codex/models_cache.json 最新 gpt-*-astra 或跨代旗舰（如 gpt-6.3-astra）
 effort = "high"
 
 [tiers.hard]
-model = "gpt-6.2-astra"
+model = "auto-astra"
 effort = "xhigh"
 
 [council]
 default_mode = "auto"     # auto | research | architecture | decision | debug
+default_detail = "full"   # full（7 节完整纪要）| brief（3 节快速二诊简报）
 max_rounds = 2
 anonymize_peers = true
 ```
@@ -303,7 +320,9 @@ anonymize_peers = true
 ```text
 personal_ai_orchestrator/
 ├── plugin.json                              # Antigravity 插件清单
-├── install.sh / uninstall.sh / Makefile     # 安装、卸载与测试入口
+├── install.sh / uninstall.sh                # Linux & macOS 安装与卸载脚本
+├── install.ps1 / uninstall.ps1              # Windows PowerShell 安装与卸载脚本
+├── Makefile                                 # 测试入口
 ├── skills/
 │   ├── dual-ai-codex-orchestrator/          # [构建 Skill] Build 模式、Worktree、DAG
 │   │   ├── SKILL.md

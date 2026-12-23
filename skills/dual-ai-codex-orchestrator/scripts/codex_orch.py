@@ -21,10 +21,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import queue
 import re
-import select
 import subprocess
 import sys
+import threading
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,21 +45,24 @@ import orch_worktree
 SKILL_ROOT = _SCRIPTS_DIR.parent
 RESOURCES_DIR = SKILL_ROOT / "resources"
 DEFAULT_MODELS_CACHE = Path("~/.codex/models_cache.json").expanduser()
-CLI_VERSION = "1.6.0"
+CLI_VERSION = "1.7.0"
 
-EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra")
+LADDER_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra")
+EFFORT_LEVELS = (*LADDER_EFFORT_LEVELS, "persistent")
+LATEST_ASTRA_MODEL = orch_config.LATEST_ASTRA_MODEL
+LATEST_SOL_MODEL = orch_config.LATEST_SOL_MODEL
 TIER_PRESETS: dict[str, tuple[str, str]] = {
-    "simple": ("gpt-6.2-sol", "xhigh"),
-    "medium": ("gpt-6.2-astra", "high"),
-    "hard": ("gpt-6.2-astra", "xhigh"),
+    "simple": (LATEST_SOL_MODEL, "xhigh"),
+    "medium": (LATEST_ASTRA_MODEL, "high"),
+    "hard": (LATEST_ASTRA_MODEL, "xhigh"),
 }
 
 ESCALATION_LADDER: tuple[tuple[str, str, str], ...] = (
-    ("simple", "gpt-6.2-sol", "xhigh"),
-    ("medium", "gpt-6.2-astra", "high"),
-    ("hard", "gpt-6.2-astra", "xhigh"),
-    ("hard", "gpt-6.2-astra", "max"),
-    ("hard", "gpt-6.2-astra", "ultra"),
+    ("simple", LATEST_SOL_MODEL, "xhigh"),
+    ("medium", LATEST_ASTRA_MODEL, "high"),
+    ("hard", LATEST_ASTRA_MODEL, "xhigh"),
+    ("hard", LATEST_ASTRA_MODEL, "max"),
+    ("hard", LATEST_ASTRA_MODEL, "ultra"),
 )
 
 GEMINI_RULE_START = "<!-- dual-ai-codex-orchestrator:start -->"
@@ -77,7 +81,8 @@ def resolve_model_and_effort(
 ) -> tuple[str | None, str | None]:
     active_presets = presets or TIER_PRESETS
     preset_model, preset_effort = active_presets[tier] if (tier and tier in active_presets) else (None, None)
-    return model or preset_model, effort or preset_effort
+    resolved_model = orch_config.resolve_codex_model_alias(model or preset_model)
+    return resolved_model, effort or preset_effort
 
 
 def build_escalation_ladder(
@@ -89,8 +94,8 @@ def build_escalation_ladder(
 
     ladder = [(tier, *(presets.get(tier) or TIER_PRESETS[tier])) for tier in ("simple", "medium", "hard")]
     _, hard_model, hard_effort = ladder[-1]
-    if hard_effort in EFFORT_LEVELS:
-        higher_efforts = EFFORT_LEVELS[EFFORT_LEVELS.index(hard_effort) + 1:]
+    if hard_effort in LADDER_EFFORT_LEVELS:
+        higher_efforts = LADDER_EFFORT_LEVELS[LADDER_EFFORT_LEVELS.index(hard_effort) + 1:]
         ladder.extend(("hard", hard_model, effort) for effort in higher_efforts)
     return tuple(ladder)
 
@@ -202,17 +207,37 @@ def validate_images(images: list[str] | None, base_dir: Path | None = None) -> t
 
 def probe_codex_quota(codex_bin: str = "codex", timeout: float = 6.0) -> dict[str, Any]:
     """Query live Codex subscription rate limits via official `codex app-server` JSON-RPC."""
+    resolved_bin = orch_providers.resolve_provider_binary("codex", codex_bin)
+    if resolved_bin is None:
+        return {"status": "not_installed", "message": f"'{codex_bin}' binary not found on PATH."}
+
     proc: subprocess.Popen[str] | None = None
+    reader: threading.Thread | None = None
     try:
         proc = subprocess.Popen(
-            [codex_bin, "app-server", "--listen", "stdio://"],
+            [resolved_bin, "app-server", "--listen", "stdio://"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         assert proc.stdin is not None and proc.stdout is not None
         deadline = time.monotonic() + timeout
+        line_queue: queue.Queue[str | None] = queue.Queue()
+
+        def _read_stdout(stream: Any) -> None:
+            try:
+                for raw_line in stream:
+                    line_queue.put(raw_line)
+            except (OSError, ValueError):
+                pass
+            finally:
+                line_queue.put(None)
+
+        reader = threading.Thread(target=_read_stdout, args=(proc.stdout,), daemon=True)
+        reader.start()
 
         def send(obj: dict[str, Any]) -> None:
             assert proc is not None and proc.stdin is not None
@@ -220,16 +245,15 @@ def probe_codex_quota(codex_bin: str = "codex", timeout: float = 6.0) -> dict[st
             proc.stdin.flush()
 
         def read_response(req_id: int) -> dict[str, Any]:
-            assert proc is not None and proc.stdout is not None
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError("Timed out waiting for codex app-server response")
-                ready, _, _ = select.select([proc.stdout], [], [], remaining)
-                if not ready:
-                    raise TimeoutError("Timed out waiting for codex app-server response")
-                line = proc.stdout.readline()
-                if not line:
+                try:
+                    line = line_queue.get(timeout=remaining)
+                except queue.Empty:
+                    raise TimeoutError("Timed out waiting for codex app-server response") from None
+                if line is None:
                     raise RuntimeError("codex app-server closed stdout unexpectedly")
                 try:
                     msg = json.loads(line)
@@ -262,6 +286,9 @@ def probe_codex_quota(codex_bin: str = "codex", timeout: float = 6.0) -> dict[st
             try:
                 if proc.stdin:
                     proc.stdin.close()
+            except OSError:
+                pass
+            try:
                 proc.terminate()
                 proc.wait(timeout=1.5)
             except (OSError, subprocess.SubprocessError):
@@ -270,6 +297,13 @@ def probe_codex_quota(codex_bin: str = "codex", timeout: float = 6.0) -> dict[st
                     proc.wait(timeout=1.0)
                 except (OSError, subprocess.SubprocessError):
                     pass
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except OSError:
+                pass
+        if reader is not None:
+            reader.join(timeout=0.5)
 
 
 def _normalize_quota_result(result: dict[str, Any]) -> dict[str, Any]:
@@ -360,6 +394,7 @@ def build_codex_cmd(
     effort: str | None = None,
     thread_id: str | None = None,
     images: list[Path] | None = None,
+    codex_bin: str = "codex",
 ) -> list[str]:
     image_args: list[str] = []
     for img in images or []:
@@ -367,7 +402,7 @@ def build_codex_cmd(
 
     if mode == "run":
         cmd = [
-            "codex",
+            codex_bin,
             "exec",
             "--json",
             "-s",
@@ -388,7 +423,7 @@ def build_codex_cmd(
     if not thread_id:
         raise ValueError("thread_id is required for resume mode")
     cmd = [
-        "codex",
+        codex_bin,
         "exec",
         "resume",
         "--json",
@@ -416,6 +451,8 @@ def resolve_repo_root(repo_arg: str | None = None, cwd: Path | None = None) -> P
             cwd=str(start),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
@@ -447,6 +484,8 @@ def git_diff_stat(cwd: Path) -> str:
             cwd=str(cwd),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=10,
             check=False,
         )
@@ -498,6 +537,21 @@ def parse_jsonl_events(events_path: Path) -> dict[str, Any]:
     }
 
 
+def read_optional_text(
+    inline_arg: str | None, file_arg: str | None, base_dir: Path | None = None
+) -> str:
+    if file_arg:
+        p = Path(file_arg).expanduser()
+        if not p.is_absolute() and base_dir is not None and not p.exists():
+            p = base_dir / p
+        if not p.is_file():
+            raise FileNotFoundError(f"File not found: {file_arg}")
+        return p.read_text(encoding="utf-8")
+    if inline_arg:
+        return inline_arg
+    return ""
+
+
 def read_prompt(prompt_arg: str | None, prompt_file: str | None, base_dir: Path | None = None) -> str:
     if prompt_file:
         p = Path(prompt_file).expanduser()
@@ -547,10 +601,17 @@ def _execute_codex(
         print(f"Preflight error: {img_err}", file=sys.stderr)
         return 2, {"error": img_err}
 
+    cfg_codex_bin = str(((cfg.get("providers") or {}).get("codex") or {}).get("bin") or "codex")
+    resolved_codex_bin = orch_providers.resolve_provider_binary("codex", cfg_codex_bin)
+    if resolved_codex_bin is None:
+        err_msg = f"Codex CLI '{cfg_codex_bin}' not found on PATH or standard install locations."
+        print(f"Preflight error: {err_msg}", file=sys.stderr)
+        return 127, {"error": err_msg}
+
     quota_capped = False
     quota_remaining: float | None = None
     if quota_guard:
-        quota = probe_codex_quota()
+        quota = probe_codex_quota(codex_bin=resolved_codex_bin)
         if quota.get("status") in ("ok", "rate_limited"):
             quota_remaining = quota.get("remaining_percent")
             allowed, adjusted_effort, was_capped, warn_msg = apply_quota_guard(
@@ -584,12 +645,13 @@ def _execute_codex(
         effort=effort,
         thread_id=thread_id,
         images=resolved_images,
+        codex_bin=resolved_codex_bin,
     )
 
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
     for k, v in (cfg.get("env") or {}).items():
-        env[str(k)] = os.path.expandvars(os.path.expanduser(str(v)))
+        env[str(k)] = orch_providers._expand_env_value(str(v))
 
     timed_out = False
     returncode = 0
@@ -605,10 +667,15 @@ def _execute_codex(
                 cwd=str(cwd),
                 env=env,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=False,
             )
             returncode = proc.returncode
+        except FileNotFoundError:
+            stderr_fh.write(f"Codex binary not found: {resolved_codex_bin}\n")
+            returncode = 127
         except subprocess.TimeoutExpired:
             timed_out = True
             returncode = 124
@@ -1758,7 +1825,15 @@ def cmd_council(args: argparse.Namespace) -> int:
         rounds = args.rounds if args.rounds is not None else 1
         capped_rounds = max(1, min(rounds, orch_council.resolve_max_rounds(cfg)))
         mode = orch_council.resolve_council_mode(args.council_mode, cfg)
+        detail = orch_council.resolve_council_detail(
+            getattr(args, "detail", None), cfg, brief=bool(getattr(args, "brief", False))
+        )
         pitch_text = read_prompt(args.pitch, args.pitch_file, base_dir=repo_root)
+        chair_stance_text = read_optional_text(
+            getattr(args, "chair_stance", None),
+            getattr(args, "chair_stance_file", None),
+            base_dir=repo_root,
+        )
         critics = orch_council.resolve_critics(
             args.critics, cfg, mode=mode, tier=args.tier, effort=args.effort
         )
@@ -1793,10 +1868,21 @@ def cmd_council(args: argparse.Namespace) -> int:
             save_to_display = str(resolved_save)
 
     if args.dry_run:
+        preview_critics = list(critics)
+        if chair_stance_text.strip():
+            preview_critics = [
+                orch_council.build_chair_blind_critic(getattr(args, "chair_model", None)),
+                *[
+                    {**c, "peer_label": f"Peer {chr(ord('A') + (idx % 26))}"}
+                    for idx, c in enumerate(critics, start=1)
+                ],
+            ]
         preview = {
             "dry_run": True,
             "topic": args.topic,
             "mode": mode,
+            "detail": detail,
+            "has_chair_stance": bool(chair_stance_text.strip()),
             "north_star": north_star or None,
             "save_to": save_to_display,
             "rounds": capped_rounds,
@@ -1804,7 +1890,7 @@ def cmd_council(args: argparse.Namespace) -> int:
             "early_stop": early_stop,
             "anonymize_peers": anonymize,
             "evidence_files": args.evidence_file or [],
-            "critics": critics,
+            "critics": preview_critics,
             "providers_status": {
                 p["provider"]: {"installed": p["installed"], "enabled": p["enabled"]}
                 for p in orch_providers.detect_providers(cfg)
@@ -1839,6 +1925,9 @@ def cmd_council(args: argparse.Namespace) -> int:
         critics=critics,
         evidence=evidence_text,
         north_star=north_star,
+        chair_stance=chair_stance_text,
+        chair_model=getattr(args, "chair_model", None),
+        detail=detail,
         rounds=capped_rounds,
         pause_after_r1=bool(args.pause_after_r1),
         early_stop=early_stop,
@@ -2037,6 +2126,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Grounding literature/logs/context file(s) to anchor critique (repeatable)",
     )
     p_cn.add_argument(
+        "--chair-stance",
+        help="Inline blind Round 1 critique written by the host Chair (Antigravity) BEFORE invoking external critics",
+    )
+    p_cn.add_argument(
+        "--chair-stance-file",
+        help="Path to host Chair's blind Round 1 critique Markdown file (enables true cross-family dual-core panels with 1 external critic)",
+    )
+    p_cn.add_argument(
+        "--chair-model",
+        help="Optional model label displayed for the host Chair's blind stance (default: host-chair)",
+    )
+    p_cn.add_argument(
+        "--detail",
+        choices=orch_council.VALID_COUNCIL_DETAILS,
+        help="Output density: `full` (7-section ADR Council Minutes) or `brief` (3-block rapid second-opinion brief)",
+    )
+    p_cn.add_argument(
+        "--brief",
+        action="store_true",
+        help="Shorthand for `--detail brief` (skips Mermaid/matrix ceremony for fast second-opinion checks)",
+    )
+    p_cn.add_argument(
         "--mode",
         dest="council_mode",
         choices=orch_council.VALID_COUNCIL_MODES,
@@ -2118,7 +2229,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--tier",
         choices=tuple(TIER_PRESETS.keys()),
-        help="Difficulty preset: simple=gpt-6.2-sol(xhigh), medium=gpt-6.2-astra(high), hard=gpt-6.2-astra(xhigh; override with --effort max|ultra)",
+        help=f"Difficulty preset: simple={LATEST_SOL_MODEL}(xhigh), medium={LATEST_ASTRA_MODEL}(high), hard={LATEST_ASTRA_MODEL}(xhigh; override with --effort max|ultra|persistent)",
     )
     p_run.add_argument("--model", help="Explicit Codex model slug override")
     p_run.add_argument("--effort", choices=EFFORT_LEVELS, help="Explicit reasoning effort override")
@@ -2223,6 +2334,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
     parser = build_parser()
     args = parser.parse_args()
     handlers = {

@@ -26,12 +26,69 @@ def is_provider_enabled(provider: str, cfg: dict[str, Any]) -> bool:
     return bool(spec.get("enabled", prov == "codex"))
 
 
+def _expand_env_value(raw: str) -> str:
+    expanded = os.path.expandvars(os.path.expanduser(raw))
+    if os.name == "nt" and raw.startswith("~"):
+        return os.path.normpath(expanded)
+    return expanded
+
+
+def _discover_windows_codex_binary() -> str | None:
+    """Locate native Windows `codex.exe` shipped by Codex Desktop or VS Code extension."""
+    if os.name != "nt":
+        return None
+    candidates: list[Path] = []
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.extend(Path(local_app).glob("OpenAI/Codex/bin/*/codex.exe"))
+    candidates.extend(
+        Path.home().glob(".vscode/extensions/openai.chatgpt-*/bin/windows-x86_64/codex.exe")
+    )
+    existing = [p for p in candidates if p.is_file()]
+    if not existing:
+        return None
+    existing.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return str(existing[0])
+
+
+def _is_managed_codex_shim(path_str: str) -> bool:
+    p = Path(path_str)
+    if p.suffix.lower() not in (".cmd", ".bat") or not p.is_file():
+        return False
+    try:
+        head = p.read_text(encoding="utf-8", errors="replace")[:256]
+    except OSError:
+        return False
+    return "managed-by: dual-ai-codex-orchestrator" in head
+
+
+def resolve_provider_binary(provider: str, bin_name: str | None = None) -> str | None:
+    """Resolve a provider executable from PATH, explicit path, or Windows app bundle."""
+    prov = provider.strip().lower()
+    raw = (bin_name or prov).strip() or prov
+    resolved = shutil.which(raw)
+    if resolved:
+        if prov == "codex" and _is_managed_codex_shim(resolved):
+            direct = _discover_windows_codex_binary()
+            if direct:
+                return direct
+        return resolved
+    explicit = Path(raw).expanduser()
+    if explicit.is_file():
+        return str(explicit.resolve())
+    if prov == "codex" and raw.lower() in ("codex", "codex.exe"):
+        return _discover_windows_codex_binary()
+    return None
+
+
 def _probe_binary_version(bin_path: str) -> str | None:
     try:
         proc = subprocess.run(
             [bin_path, "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             check=False,
         )
@@ -48,7 +105,7 @@ def detect_providers(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     for name in SUPPORTED_PROVIDERS:
         spec = providers_cfg.get(name) if isinstance(providers_cfg.get(name), dict) else {}
         bin_name = str(spec.get("bin") or name)
-        resolved = shutil.which(bin_name)
+        resolved = resolve_provider_binary(name, bin_name)
         version = _probe_binary_version(resolved) if resolved else None
         rows.append(
             {
@@ -106,7 +163,7 @@ def _normalize_claude_effort(effort: str | None) -> str | None:
     if not effort:
         return None
     eff = effort.strip().lower()
-    if eff == "ultra":
+    if eff in ("ultra", "persistent"):
         return "max"
     return eff if eff in CLAUDE_EFFORTS else None
 
@@ -274,14 +331,17 @@ def invoke_readonly_provider(
     prov = provider.strip().lower()
     spec = (cfg.get("providers") or {}).get(prov) or {}
     bin_name = str(spec.get("bin") or prov)
+    resolved_bin: str | None = None
     if not is_provider_enabled(prov, cfg):
         error = f"Provider '{prov}' is disabled. Set enabled = true in [providers.{prov}]."
         exit_code = 2
-    elif shutil.which(bin_name) is None:
-        error = f"Provider CLI '{bin_name}' not found on PATH."
-        exit_code = 127
     else:
-        error = None
+        resolved_bin = resolve_provider_binary(prov, bin_name)
+        if resolved_bin is None:
+            error = f"Provider CLI '{bin_name}' not found on PATH."
+            exit_code = 127
+        else:
+            error = None
     if error:
         return {
             "ok": False,
@@ -317,10 +377,12 @@ def invoke_readonly_provider(
         system_prompt=cmd_sys_prompt,
         last_msg_path=last_msg_path,
     )
+    assert resolved_bin is not None
+    cmd[0] = resolved_bin
 
     env = os.environ.copy()
     for k, v in (cfg.get("env") or {}).items():
-        env[str(k)] = os.path.expandvars(os.path.expanduser(str(v)))
+        env[str(k)] = _expand_env_value(str(v))
 
     t0 = time.monotonic()
     timed_out = False
@@ -335,6 +397,8 @@ def invoke_readonly_provider(
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -382,3 +446,7 @@ def invoke_readonly_provider(
         "errors": errors,
         "text": parsed["text"],
     }
+
+
+if __name__ == "__main__":
+    print(_discover_windows_codex_binary() or "")

@@ -118,11 +118,15 @@ class CodexOrchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             _init_git_repo(root)
+            pass_cmd = (
+                f'"{sys.executable}" -c '
+                '"import pathlib, sys; sys.exit(0 if pathlib.Path(\'.setup_marker\').is_file() else 1)"'
+            )
             cfg = orch_config.deep_merge(
                 orch_config.DEFAULT_CONFIG,
                 {
                     "worktree": {"setup": ["echo setup_ok > .setup_marker"]},
-                    "gates": {"pass_gate": "test -f .setup_marker", "fail_gate": "exit 1"},
+                    "gates": {"pass_gate": pass_cmd, "fail_gate": "exit 1"},
                 },
             )
 
@@ -395,12 +399,12 @@ class CodexOrchTests(unittest.TestCase):
 
     def test_escalation_preflight_quota_guard_and_report(self) -> None:
         self.assertEqual(
-            codex_orch.next_escalation_step("simple", "gpt-6.2-sol", "xhigh"),
-            ("medium", "gpt-6.2-astra", "high", False),
+            codex_orch.next_escalation_step("simple", orch_config.LATEST_SOL_MODEL, "xhigh"),
+            ("medium", orch_config.LATEST_ASTRA_MODEL, "high", False),
         )
         self.assertEqual(
-            codex_orch.next_escalation_step("hard", "gpt-6.2-astra", "ultra"),
-            ("hard", "gpt-6.2-astra", "ultra", True),
+            codex_orch.next_escalation_step("hard", orch_config.LATEST_ASTRA_MODEL, "ultra"),
+            ("hard", orch_config.LATEST_ASTRA_MODEL, "ultra", True),
         )
         allowed, eff, capped, _ = codex_orch.apply_quota_guard(
             {"status": "ok", "remaining_percent": 14.0, "limit_reached": False, "reset_in_seconds": 3600},
@@ -747,14 +751,62 @@ class CodexOrchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = orch_config.load_project_config(Path(tmp))
 
-            # 1) Research mode defaults to hard (gpt-6.2-astra / xhigh); architecture defaults to medium (high)
+            # 1) Research mode defaults to hard (latest gpt-*-astra / xhigh); architecture defaults to medium (high)
             c_res = orch_council.resolve_critics("codex:reviewer2", cfg, mode="research")
-            self.assertEqual((c_res[0]["model"], c_res[0]["effort"]), ("gpt-6.2-astra", "xhigh"))
+            self.assertEqual((c_res[0]["model"], c_res[0]["effort"]), (orch_config.LATEST_ASTRA_MODEL, "xhigh"))
 
             c_arch = orch_council.resolve_critics("codex:architect", cfg, mode="architecture")
-            self.assertEqual((c_arch[0]["model"], c_arch[0]["effort"]), ("gpt-6.2-astra", "high"))
+            self.assertEqual((c_arch[0]["model"], c_arch[0]["effort"]), (orch_config.LATEST_ASTRA_MODEL, "high"))
 
-            # 2) --tier simple routes codex -> gpt-6.2-sol(xhigh), WITHOUT overwriting claude's model!
+            # 1b) Dynamic auto-astra & auto-sol discovery + next-gen flagship forward fallback
+            fake_cache = Path(tmp) / "models_cache.json"
+            fake_cache.write_text(
+                json.dumps(
+                    {
+                        "models": [
+                            {"slug": "gpt-6-astra", "visibility": "list"},
+                            {"slug": "gpt-6.2-astra", "visibility": "list"},
+                            {"slug": "gpt-6.3-astra", "visibility": "list"},
+                            {"slug": "gpt-6.10-astra", "visibility": "list"},
+                            {"slug": "gpt-9.9-astra", "visibility": "hide"},
+                            {"slug": "gpt-6.2-sol", "visibility": "list"},
+                            {"slug": "gpt-6.4-sol", "visibility": "list"},
+                            {"slug": "gpt-9.9-sol", "visibility": "hide"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(orch_config.detect_latest_astra_model(fake_cache), "gpt-6.10-astra")
+            self.assertEqual(orch_config.detect_latest_sol_model(fake_cache), "gpt-6.4-sol")
+            (Path(tmp) / "codex-orch.toml").write_text(
+                '[tiers.simple]\nmodel = "auto-sol"\neffort = "xhigh"\n'
+                '[tiers.medium]\nmodel = "auto-astra"\neffort = "high"\n',
+                encoding="utf-8",
+            )
+            auto_cfg = orch_config.load_project_config(Path(tmp), models_cache_path=fake_cache)
+            self.assertEqual(auto_cfg["tiers"]["simple"]["model"], "gpt-6.4-sol")
+            self.assertEqual(auto_cfg["tiers"]["medium"]["model"], "gpt-6.10-astra")
+            self.assertEqual(auto_cfg["providers"]["codex"]["default_model"], "gpt-6.10-astra")
+
+            nextgen_cache = Path(tmp) / "nextgen_cache.json"
+            nextgen_cache.write_text(
+                json.dumps(
+                    {
+                        "models": [
+                            {"slug": "gpt-6.3-astra", "visibility": "list"},
+                            {"slug": "gpt-7.0-sol", "visibility": "list"},
+                            {"slug": "gpt-7.0-luna", "visibility": "list"},
+                            {"slug": "gpt-7.0-zenith", "visibility": "list"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(orch_config.detect_latest_astra_model(nextgen_cache), "gpt-7.0-zenith")
+            self.assertEqual(orch_config.detect_latest_sol_model(nextgen_cache), "gpt-7.0-sol")
+
+            # 2) --tier simple routes codex -> latest sol(xhigh), WITHOUT overwriting claude's model!
             c_mix = orch_council.resolve_critics(
                 "codex:reviewer2,claude:product_critic",
                 cfg,
@@ -762,7 +814,7 @@ class CodexOrchTests(unittest.TestCase):
                 tier="simple",
                 effort="max",
             )
-            self.assertEqual((c_mix[0]["model"], c_mix[0]["effort"]), ("gpt-6.2-sol", "max"))
+            self.assertEqual((c_mix[0]["model"], c_mix[0]["effort"]), (orch_config.LATEST_SOL_MODEL, "max"))
             self.assertEqual((c_mix[1]["model"], c_mix[1]["effort"]), ("opus", "max"))
 
             # 3) Per-critic explicit model:effort beats --tier and --effort
@@ -1437,6 +1489,165 @@ class ConfigConsistencyTests(unittest.TestCase):
             self.assertEqual(codex_orch.cmd_council(self.parser.parse_args([*args, "--skip-preflight"])), 0)
             validate.assert_not_called()
             self.assertEqual(invoke.call_count, 3)
+
+    def test_cross_platform_quota_probe_and_binary_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            mock_py = root / "mock_codex_server.py"
+            mock_py.write_text(
+                "import json, sys\n"
+                "for line in sys.stdin:\n"
+                "    msg = json.loads(line)\n"
+                "    mid = msg.get('id')\n"
+                "    if msg.get('method') == 'initialize':\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'ok': True}}), flush=True)\n"
+                "    elif msg.get('method') == 'account/rateLimits/read':\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {\n"
+                "            'ordinaryUsageAllowed': True,\n"
+                "            'rateLimits': {'planType': 'pro', 'primary': {'usedPercent': 25, 'windowDurationMins': 300, 'resetsAt': 1893456000}}\n"
+                "        }}), flush=True)\n",
+                encoding="utf-8",
+            )
+            if sys.platform == "win32":
+                shim = root / "mock_codex.cmd"
+                shim.write_text(f'@echo off\r\n"{sys.executable}" "{mock_py}" %*\r\n', encoding="utf-8")
+            else:
+                shim = root / "mock_codex.sh"
+                shim.write_text(f'#!/usr/bin/env sh\nexec "{sys.executable}" "{mock_py}" "$@"\n', encoding="utf-8")
+                shim.chmod(0o755)
+
+            self.assertEqual(
+                orch_providers.resolve_provider_binary("codex", str(shim)),
+                str(shim),
+            )
+            quota = codex_orch.probe_codex_quota(codex_bin=str(shim), timeout=5.0)
+            self.assertEqual(quota["status"], "ok")
+            self.assertEqual(quota["plan_type"], "pro")
+            self.assertEqual(quota["remaining_percent"], 75.0)
+
+            cmd = codex_orch.build_codex_cmd(
+                mode="run",
+                sandbox="workspace-write",
+                cwd=root,
+                last_msg_path=root / "last.md",
+                codex_bin=str(shim),
+            )
+            self.assertEqual(cmd[0], str(shim))
+
+    def test_unshackled_prompt_dual_core_chair_stance_and_brief_minutes(self) -> None:
+        sys_p, user_p = orch_council.build_round1_prompt(
+            topic="kv-quant",
+            mode="research",
+            pitch="Quantize KV cache.",
+            evidence="src/kv.py",
+            role="reviewer2",
+            north_star="Zero recall drop.",
+        )
+        self.assertNotIn("700 words", sys_p)
+        self.assertIn("ACTIVE REPO VERIFICATION", sys_p)
+        self.assertIn("CONSTRUCTIVE SALVAGE", sys_p)
+        self.assertIn("Constructive Salvage", user_p)
+
+        critics = orch_council.resolve_critics("codex:reviewer2", orch_config.load_project_config(self.root))
+
+        # 1) Unanimous cross-family R1 (Chair blind GO + 1 external Codex GO) early-stops in 1 CLI call
+        unanimous_calls: list[str] = []
+
+        def agree_invoker(**kwargs: object) -> dict:
+            unanimous_calls.append(str(kwargs["tag"]))
+            return {
+                "ok": True,
+                "provider": str(kwargs["provider"]),
+                "exit_code": 0,
+                "duration_seconds": 0.2,
+                "timed_out": False,
+                "model": "gpt-6.3-astra",
+                "effort": "xhigh",
+                "session_id": "s1",
+                "usage": {"input_tokens": 5, "cached_input_tokens": 0, "output_tokens": 5},
+                "errors": [],
+                "text": "## Steelman\nClear.\n\nVerified against repo.\nVerdict: GO",
+            }
+
+        s_agree = orch_council.run_council(
+            repo_root=self.root,
+            topic="dual-core-agree",
+            pitch="Proposal",
+            cfg=orch_config.load_project_config(self.root),
+            mode="research",
+            critics=critics,
+            chair_stance="## Steelman\nHost blind stance.\n\nIndependent Gemini check.\nVerdict: GO",
+            chair_model="gemini-carbon-high",
+            detail="brief",
+            rounds=2,
+            invoker=agree_invoker,
+        )
+        self.assertEqual(len(unanimous_calls), 1)
+        self.assertTrue(s_agree["early_stopped"])
+        self.assertEqual(s_agree["rounds_executed"], 1)
+        brief_md = Path(s_agree["minutes_path"]).read_text(encoding="utf-8")
+        self.assertIn("`antigravity/gemini-carbon-high` (`independent_blind`)", brief_md)
+        self.assertIn("## 1. 结论与异构盲审核心分歧", brief_md)
+        self.assertIn("## 2. 未被击破的致命风险与建设性修正", brief_md)
+        self.assertIn("## 3. 最小决胜验证动作", brief_md)
+        self.assertNotIn("```mermaid", brief_md)
+        self.assertNotIn("核心关注点与争论焦点矩阵", brief_md)
+
+        # 2) Disagreement (Chair blind GO vs external Codex PIVOT) triggers anonymized R2 cross-exam on 1 external critic
+        r2_prompts: list[str] = []
+
+        def disagree_invoker(**kwargs: object) -> dict:
+            tag = str(kwargs["tag"])
+            if tag.startswith("r2_"):
+                r2_prompts.append(str(kwargs["prompt_text"]))
+            return {
+                "ok": True,
+                "provider": str(kwargs["provider"]),
+                "exit_code": 0,
+                "duration_seconds": 0.3,
+                "timed_out": False,
+                "model": "gpt-6.3-astra",
+                "effort": "xhigh",
+                "session_id": tag,
+                "usage": {"input_tokens": 5, "cached_input_tokens": 0, "output_tokens": 5},
+                "errors": [],
+                "text": f"## Steelman\nCounterexample found ({tag}).\nVerdict: PIVOT",
+            }
+
+        chair_file = self.root / "chair_r1.md"
+        chair_file.write_text("Blind host analysis: lock-free ring buffer holds.\nVerdict: GO\n", encoding="utf-8")
+        cli_args = self.parser.parse_args(
+            [
+                "council",
+                "--repo",
+                str(self.root),
+                "--topic",
+                "dual-core-clash",
+                "--pitch",
+                "Use lock-free ring buffer.",
+                "--chair-stance-file",
+                str(chair_file),
+                "--critics",
+                "codex:architect",
+                "--rounds",
+                "2",
+                "--brief",
+                "--skip-preflight",
+                "--format",
+                "json",
+            ]
+        )
+        with patch.object(orch_providers, "invoke_readonly_provider", side_effect=disagree_invoker) as mocked_inv, redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(codex_orch.cmd_council(cli_args), 0)
+        self.assertEqual(mocked_inv.call_count, 2)  # 1 R1 call + 1 R2 call!
+        self.assertEqual(len(r2_prompts), 1)
+        self.assertIn("### Peer #1", r2_prompts[0])
+        self.assertIn("Blind host analysis: lock-free ring buffer holds.", r2_prompts[0])
+        self.assertNotIn("antigravity", r2_prompts[0])
+        clash_session = json.loads(out.getvalue())
+        self.assertEqual(clash_session["rounds_executed"], 2)
+        self.assertEqual(clash_session["detail"], "brief")
+        self.assertTrue(clash_session["has_chair_stance"])
 
 
 if __name__ == "__main__":

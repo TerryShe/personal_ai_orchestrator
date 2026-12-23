@@ -44,6 +44,7 @@ _DRIFT_CHECK_FIELD = "- **方向偏离自检（Drift Check）**: "
 _EXECUTIVE_BRIEF_HEADING = "## 2. 30 秒决策摘要（Executive Brief）"
 _PANEL_VERDICTS_HEADING = "### 审稿席位速览（Panel Verdicts）"
 VALID_COUNCIL_MODES = ("research", "architecture", "decision", "debug")
+VALID_COUNCIL_DETAILS = ("full", "brief")
 
 PROFILE_DEFAULT_COUNCIL_MODE: dict[str, str] = {
     "research": "research",
@@ -52,88 +53,90 @@ PROFILE_DEFAULT_COUNCIL_MODE: dict[str, str] = {
 }
 
 MODE_DEFAULT_COUNCIL_TIER: dict[str, str] = {
-    "research": "hard",        # gpt-6.2-astra (xhigh) — high-stakes scientific direction vetting
-    "architecture": "medium",  # gpt-6.2-astra (high)
-    "decision": "medium",      # gpt-6.2-astra (high)
-    "debug": "medium",         # gpt-6.2-astra (high)
+    "research": "hard",        # latest gpt-*-astra (xhigh) — high-stakes scientific direction vetting
+    "architecture": "medium",  # latest gpt-*-astra (high)
+    "decision": "medium",      # latest gpt-*-astra (high)
+    "debug": "medium",         # latest gpt-*-astra (high)
 }
 
 PERSONA_INSTRUCTIONS: dict[str, str] = {
     "reviewer2": (
         "You are an uncompromising top-tier venue Reviewer #2 / Area Chair. "
-        "Your job is NOT to encourage the author; your job is to stress-test the idea and find "
-        "fatal flaws, prior art collisions, hidden assumptions, and unfair baselines before any "
-        "weeks of compute or coding are wasted. Never flatter or agree politely without proof."
+        "Stress-test the proposal for fatal flaws, prior-art collisions, load-bearing hidden assumptions, "
+        "and baseline/evaluation pitfalls before compute or engineering time is spent. Never flatter — "
+        "and whenever a flaw is fixable, state the sharpest constructive reformulation that preserves the North Star."
     ),
     "premortem": (
         "You are a Premortem Risk Analyst. Assume this proposal or direction has FAILED "
-        "catastrophically 6 months from now. Work backward to identify the top 3 concrete, "
-        "mechanical causes of failure before evaluating current safeguards."
+        "catastrophically 6 months from now. Trace backward to the top concrete, mechanical causes "
+        "of failure, distinguish fatal design dead-ends from fixable gaps, and state the minimal structural safeguard."
     ),
     "theory_critic": (
         "You are a formal theory and methodology skeptic. Focus on mathematical soundness, "
-        "assumption chaining, counterexamples that break the core claim, and whether the claimed "
-        "mechanism actually explains the expected gain."
+        "assumption chaining, explicit counterexamples that break the core claim, whether the proposed "
+        "mechanism truly explains the expected gain, and how to tighten the formulation if salvageable."
     ),
     "systems_critic": (
-        "You are a pragmatic systems and empirical evaluation skeptic. Focus on engineering/compute "
-        "feasibility, real-world bottlenecks, confounding variables, ablation necessity, and the "
-        "cheapest possible experiment that could falsify the idea within 48 hours."
+        "You are a pragmatic systems and empirical evaluation skeptic. Focus on real-world bottlenecks, "
+        "compute/memory/latency reality, confounding variables, ablation necessity, and the "
+        "cheapest experiment that could falsify or validate the core bet within 48 hours."
     ),
     "architect": (
-        "You are a principal distributed-systems architect conducting an adversarial design review. "
-        "Attack complexity, failure modes, tight coupling, operational risk, and premature abstraction."
+        "You are a principal systems architect conducting an adversarial yet constructive design review. "
+        "Attack accidental complexity, production failure modes, tight coupling, and operational risk — "
+        "and contrast directly against the strongest simpler architecture."
     ),
     "security_critic": (
         "You are a red-team security and reliability auditor. Probe trust boundaries, abuse cases, "
-        "data leakage, failure recovery, and silent corruption scenarios."
+        "data leakage, failure recovery, and silent corruption scenarios with concrete exploit/failure paths."
     ),
     "product_critic": (
-        "You are a sharp strategy and decision skeptic. Challenge unclear goals, sunk-cost fallacies, "
-        "opportunity costs, irreversibility, and unvalidated assumptions."
+        "You are a sharp strategy and decision skeptic. Challenge proxy-metric traps, sunk-cost fallacies, "
+        "opportunity costs, irreversibility (one-way vs two-way doors), and unvalidated assumptions."
     ),
     "debugger": (
         "You are a staff-level incident investigator performing blind root-cause analysis. "
-        "Distrust premature hypotheses, rank competing causal mechanisms by evidence, and propose "
-        "the fastest discriminating probe."
+        "Distrust premature hypotheses, inspect real code/logs when accessible, rank competing causal mechanisms "
+        "by evidence fit, and design the fastest discriminating probe."
     ),
 }
 
 MODE_RUBRICS: dict[str, str] = {
     "research": (
-        "Evaluate the pitch strictly on these 5 axes (cite items from Evidence when available; "
-        "mark uncertain literature gaps as [NEEDS LITERATURE CHECK]):\n"
-        "1. **Novelty & Prior-Art Risk**: Closest existing work? Genuine delta or incremental rebranding?\n"
-        "2. **Core Assumption Stress-Test**: Identify 2-3 load-bearing assumptions and the strongest counterexample.\n"
-        "3. **Experimental Rigor & Anti-Leakage**: Mandatory baselines, ablations, and anti-reward-hacking controls.\n"
-        "4. **Cheapest Falsification Test (MVP)**: Smallest, fastest experiment that could KILL this idea early.\n"
-        "5. **Verdict**: End with a line `Verdict: GO` | `Verdict: PIVOT` | `Verdict: KILL` | `Verdict: NEED_INFO` and explicit criteria."
+        "Use these diagnostic lenses (collapse non-issues to 1 line; go deep with full derivations, "
+        "counterexamples, or repo `file:line` citations on the 1-3 load-bearing risks; mark uncertain literature "
+        "gaps as `[NEEDS LITERATURE CHECK]`):\n"
+        "- **Novelty & Prior-Art Collision**: Closest existing work — genuine mechanism delta or incremental rebranding?\n"
+        "- **Core Assumption Counterexample**: Load-bearing assumptions and the sharpest mathematical/empirical counterexample.\n"
+        "- **Experimental Rigor & Anti-Leakage**: Mandatory baselines, ablations, and anti-reward-hacking controls.\n"
+        "- **Cheapest Falsification MVP & Constructive Salvage**: Fastest experiment to KILL/validate early, plus any tighter formulation that rescues the North Star if pivoting.\n"
+        "- **Verdict**: End with a line `Verdict: GO` | `Verdict: PIVOT` | `Verdict: KILL` | `Verdict: NEED_INFO` and explicit pass/fail criteria."
     ),
     "architecture": (
-        "Evaluate the proposal strictly on these 5 axes (anchor claims to concrete files, interfaces, "
-        "or metrics from Evidence; mark unsupported claims as [UNVERIFIED CLAIM]):\n"
-        "1. **Problem-Solution Fit**: Does this solve the actual bottleneck or add accidental complexity?\n"
-        "2. **Failure Modes & Edge Cases**: Top 3 ways this breaks in production or under concurrency.\n"
-        "3. **Simpler Alternative**: Strongest simpler design and concrete trade-offs.\n"
-        "4. **Migration, Rollback & Testability**: Safest verification and rollback path.\n"
-        "5. **Verdict**: End with a line `Verdict: GO` | `Verdict: PIVOT` | `Verdict: KILL` | `Verdict: NEED_INFO`."
+        "Use these diagnostic lenses (collapse non-issues to 1 line; anchor load-bearing claims to concrete "
+        "repository files, interfaces, or metrics, marking unverified assumptions as `[UNVERIFIED CLAIM]`):\n"
+        "- **Problem-Solution Fit**: Solves the real bottleneck or introduces accidental complexity?\n"
+        "- **Production Failure Modes**: Concrete concurrency, state, recovery, or scale failure traces.\n"
+        "- **Strongest Simpler Alternative**: What is the cleanest simpler design that still meets the North Star, and its exact trade-off?\n"
+        "- **Migration, Rollback & Verification**: Safest incremental rollout, 0-token verification gate, and rollback path.\n"
+        "- **Verdict**: End with a line `Verdict: GO` | `Verdict: PIVOT` | `Verdict: KILL` | `Verdict: NEED_INFO`."
     ),
     "decision": (
-        "Evaluate this decision strictly on these 5 axes:\n"
-        "1. **Goal Alignment & Framing**: Are we solving the real objective or a proxy/wrong problem?\n"
-        "2. **Hidden Costs & Opportunity Cost**: What are we implicitly giving up or locking ourselves into?\n"
-        "3. **Downside Risk & Reversibility**: Worst credible failure mode and how hard it is to undo (two-way vs one-way door).\n"
-        "4. **Cheapest Information-Gathering Step**: Fastest low-cost check to reduce uncertainty before committing.\n"
-        "5. **Verdict**: End with a line `Verdict: GO` | `Verdict: PIVOT` | `Verdict: KILL` | `Verdict: NEED_INFO`."
+        "Use these diagnostic lenses (collapse non-issues to 1 line; focus full analytical depth on the decisive trade-offs):\n"
+        "- **Goal Framing**: Solving the true North Star or optimizing a proxy/wrong problem?\n"
+        "- **Opportunity Cost & Lock-In**: What high-value option are we giving up or locking ourselves out of?\n"
+        "- **Downside & Reversibility**: Worst credible failure mode, one-way vs two-way door analysis, and constructive alternative.\n"
+        "- **Cheapest Information Probe**: Fastest low-cost action to collapse uncertainty before committing.\n"
+        "- **Verdict**: End with a line `Verdict: GO` | `Verdict: PIVOT` | `Verdict: KILL` | `Verdict: NEED_INFO`."
     ),
     "debug": (
-        "Perform blind root-cause triage strictly on these 5 axes (cite concrete logs, stack frames, "
-        "or code paths from Evidence; mark guesses as [UNVERIFIED HYPOTHESIS]):\n"
-        "1. **Competing Root-Cause Hypotheses (Top 3)**: Rank distinct hypotheses (avoid anchoring on the first plausible guess).\n"
-        "2. **Evidence Fit & Contradictions**: Which observed symptoms support or contradict each hypothesis?\n"
-        "3. **Blind Spots / Missing Telemetry**: What crucial log, state, or invariant has not been checked yet?\n"
-        "4. **Fastest Discriminating Probe**: Minimal read-only test/repro that eliminates >=2 hypotheses at once.\n"
-        "5. **Verdict**: End with a line `Verdict: GO` (clear fix path) | `Verdict: PIVOT` (reframe bug) | `Verdict: NEED_INFO` (run probe first)."
+        "Perform blind root-cause triage using these lenses (actively inspect repository code/configs/logs when "
+        "available; cite exact `file:line` or stack frames; mark unverified guesses as `[UNVERIFIED HYPOTHESIS]`):\n"
+        "- **Competing Root-Cause Hypotheses (Top 3)**: Rank distinct causal mechanisms (break single-hypothesis anchoring).\n"
+        "- **Evidence Fit & Contradictions**: Which observed facts/code paths support or falsify each hypothesis?\n"
+        "- **Missing Invariant / Telemetry**: Crucial state, boundary condition, or log not yet checked.\n"
+        "- **Fastest Discriminating Probe**: Minimal read-only test or instrumentation that eliminates >=2 hypotheses in one shot.\n"
+        "- **Verdict**: End with a line `Verdict: GO` (verified root cause & fix path) | `Verdict: PIVOT` (reframe symptom) | `Verdict: NEED_INFO` (run probe first)."
     ),
 }
 
@@ -141,8 +144,15 @@ _SHARED_CRITIQUE_RULES = (
     "- NO EMPTY PRAISE: Do NOT flatter ('great idea', 'interesting direction', 'you are right').\n"
     "- SCOPE GUARD: Stay anchored to the North Star goal. If you challenge the goal itself, tag "
     "that point `[SCOPE CHALLENGE]` instead of silently changing the subject.\n"
-    "- FACT ANCHORING: Do NOT invent citations or unverified facts; mark unknowns as `[NEEDS CHECK]`.\n"
-    "- Keep your critique crisp, dense, and structured in Markdown (<= 700 words)."
+    "- ACTIVE REPO VERIFICATION: Treat the Pitch and Evidence bundle as starting claims, NOT ground truth. "
+    "When running inside a repository with read-only tools, actively inspect referenced source files, configs, "
+    "tests, or logs to verify load-bearing assumptions directly rather than relying solely on second-hand summaries.\n"
+    "- CONSTRUCTIVE SALVAGE: Do NOT stop at clever nihilism. When recommending `PIVOT` (or flagging a major flaw), "
+    "propose the sharpest concrete reformulation or simpler design that rescues the North Star; reserve `KILL` for "
+    "cases where the North Star or core mechanism is fundamentally broken, and prove why.\n"
+    "- FACT ANCHORING & UNCONSTRAINED DEPTH: Never invent citations; mark unknowns as `[NEEDS CHECK]`. "
+    "Collapse non-issues to a single line and spend full, unconstrained analytical depth (complete derivations, "
+    "counterexamples, exact `file:line` traces) on the 1-3 decisive risks — no arbitrary word limit."
 )
 
 ANTI_SYCOPHANCY_RULES = (
@@ -193,6 +203,39 @@ def resolve_council_mode(explicit_mode: str | None, cfg: dict[str, Any]) -> str:
         return configured
     profile = str((cfg.get("project") or {}).get("profile") or "engineering").strip().lower()
     return PROFILE_DEFAULT_COUNCIL_MODE.get(profile, "decision")
+
+
+def resolve_council_detail(
+    explicit_detail: str | None,
+    cfg: dict[str, Any],
+    *,
+    brief: bool = False,
+) -> str:
+    """Resolve output minutes density (`full` 7-section ADR vs `brief` 3-block second-opinion)."""
+    if brief:
+        return "brief"
+    if explicit_detail:
+        clean = explicit_detail.strip().lower()
+        if clean not in VALID_COUNCIL_DETAILS:
+            raise ValueError(
+                f"Unsupported council detail '{explicit_detail}'. Expected one of {VALID_COUNCIL_DETAILS}."
+            )
+        return clean
+    configured = str((cfg.get("council") or {}).get("default_detail") or "full").strip().lower()
+    return configured if configured in VALID_COUNCIL_DETAILS else "full"
+
+
+def build_chair_blind_critic(chair_model: str | None = None) -> dict[str, Any]:
+    """Construct a precomputed Round 1 blind panelist entry for the host Chair (Antigravity)."""
+    return {
+        "id": "c0_antigravity_blind",
+        "peer_label": "Peer A",
+        "provider": "antigravity",
+        "role": "independent_blind",
+        "model": (chair_model or "").strip() or "host-chair",
+        "effort": None,
+        "precomputed": True,
+    }
 
 
 def resolve_max_rounds(cfg: dict[str, Any]) -> int:
@@ -279,7 +322,7 @@ def resolve_critics(
       1. Explicit per-critic `provider:role:model:effort`
       2. CLI `--tier` / `--effort` (for `codex`, applies `(model, effort)` from `[tiers]`;
          for non-Codex providers like `claude`, preserves their own default model and applies `effort`)
-      3. Mode default tier (`research` -> `hard` [`gpt-6.2-astra`/`xhigh`]; others -> `medium` [`gpt-6.2-astra`/`high`])
+      3. Mode default tier (`research` -> `hard` [latest `gpt-*-astra`/`xhigh`]; others -> `medium` [latest `gpt-*-astra`/`high`])
       4. Provider `[providers.<name>]` defaults
     """
     if critics_arg:
@@ -308,7 +351,9 @@ def resolve_critics(
         c = parse_critic_spec(item, idx=i)
         prov_spec = providers_cfg.get(c["provider"]) if isinstance(providers_cfg.get(c["provider"]), dict) else {}
         if c["provider"] == "codex":
-            if not c["model"]:
+            if c["model"]:
+                c["model"] = orch_config.resolve_codex_model_alias(c["model"])
+            else:
                 c["model"] = tier_model or (str(prov_spec["default_model"]) if prov_spec.get("default_model") else None)
             if not c["effort"]:
                 c["effort"] = effort or tier_effort or (str(prov_spec["default_effort"]) if prov_spec.get("default_effort") else None)
@@ -429,6 +474,7 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
     north_star = (session.get("north_star") or "").strip()
     human_steering = (session.get("human_steering") or "").strip()
     status = str(session.get("status") or "COMPLETED")
+    detail = str(session.get("detail") or "full").strip().lower()
 
     failed_r1 = [c["peer_label"] for c in critics if not (r1.get(c["id"]) or {}).get("ok")]
 
@@ -436,7 +482,7 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
         f"# Council 会议纪要: {session['topic']}",
         "",
         (
-            f"- **状态**: `{status}` | **模式**: `{session['mode']}` | **轮次**: `{session['rounds_executed']}` "
+            f"- **状态**: `{status}` | **模式**: `{session['mode']}` | **篇幅**: `{detail}` | **轮次**: `{session['rounds_executed']}` "
             f"| **时间**: `{session['created_at']}` | **匿名+乱序交叉质询**: `{session['anonymize_peers']}` "
             f"| **证据锚定**: `{'yes' if session['has_evidence'] else 'no (注意核查未经证实的论点)'}`"
         ),
@@ -496,86 +542,111 @@ def format_council_minutes_markdown(session: dict[str, Any]) -> str:
             r2_cells = f" {st2} | `{v2}` | {dur2} |"
         lines.append(f"| `{c['peer_label']}` | {prof} | {st1} | `{v1}` | {dur1} |{r2_cells}")
 
-    # Compact Mermaid overview skeleton (Chair enriches labels during synthesis)
-    mermaid_lines = [
-        "```mermaid",
-        "flowchart LR",
-        f'    NS["North Star: {_mermaid_safe(north_star or session["topic"])}"]',
-    ]
-    for idx, c in enumerate(critics, start=1):
-        cid = c["id"]
-        o_last = r2.get(cid) or r1.get(cid) or {}
-        v_last = o_last.get("verdict") or extract_verdict(str(o_last.get("text") or ""))
-        mermaid_lines.append(
-            f'    P{idx}["{c["peer_label"]} ({c["role"]}): {v_last}"]'
-        )
-        mermaid_lines.append(f"    NS --> P{idx}")
-        mermaid_lines.append(f"    P{idx} --> D")
-    mermaid_lines.append('    D["Chair & Human Decision (GO / PIVOT / KILL)"]')
-    mermaid_lines.append("```")
-
-    lines.extend(
-        [
-            "",
-            CHAIR_SYNTHESIS_START,
-            "",
-            "## 1. 核心目标锚点与防跑偏检查（North Star & Drift Check）",
-            "",
-            f"{_DRIFT_CHECK_FIELD}`[ ] 未偏离核心目标`  `[ ] 存在部分跑偏讨论（已在下方标注隔离）`",
-            "- **Steelman 理解核对**: _审稿人开篇 2–3 句复述是否准确理解了你的原意，还是在打稻草人？_",
-            "- **跑偏/越界提示**: _由主席（Antigravity）汇总审稿中是否出现偷换问题、过度发散或偏离约束的讨论_",
-            "",
-            _EXECUTIVE_BRIEF_HEADING,
-            "",
-            "- **主席综合建议**: `[ ] GO`  `[ ] PIVOT`  `[ ] KILL`  `[ ] NEED_INFO`",
-            "- **一句话结论**: _由主席（Antigravity）在阅读全部审稿原文后填写_",
-            "",
-            "### 辩论全景图（5 秒看全局）",
-            *mermaid_lines,
-            "",
-            "## 3. 核心关注点与争论焦点矩阵（Focus & Contention Matrix）",
-            "| 核心议题 / 风险点 | 为何关键 | 各方立场与核心论据 | 共识 / 分歧状态 | 是否紧扣目标 |",
-            "| :--- | :--- | :--- | :---: | :---: |",
-            "| _（待主席提炼）_ | _（影响范围）_ | _（Peer A vs Peer B / Chair）_ | `共识` / `分歧` | `紧扣` / `跑偏` |",
-            "",
-            "## 4. 未被反驳的少数派保留意见（Unrefuted Minority Report）",
-            "> **防共识坍塌铁律**：严禁按票数淹没少数派有效异议；任何未被正面逻辑或证据击破的少数派警告必须在此单独高亮。",
-            "- _（若存在未被反驳的少数派核心风险，由主席在此逐条列出；若无则写“无”）_",
-            "",
-        ]
-    )
-
-    include_r2_audit = bool(r2) or status == "PAUSED_AFTER_R1"
-    if include_r2_audit:
+    if detail == "brief":
         lines.extend(
             [
-                "## 5. 立场演变与防奉承审计（Round 1 -> Round 2 Audit）",
-                "- **坚持立场的分歧点（`HELD_FIRM`）**: _哪些反对意见经受住了交叉质询？_",
-                "- **基于证据的修正（`UPDATED_ON_EVIDENCE`）**: _谁改变了看法，依据了哪条具体证据？_",
-                "- **奉承/无依据妥协预警**: _若存在无新证据却突然改口赞同，在此明确标红_",
+                "",
+                CHAIR_SYNTHESIS_START,
+                "",
+                "## 1. 结论与异构盲审核心分歧（Verdict & Key Delta）",
+                "",
+                "- **主席综合建议**: `[ ] GO`  `[ ] PIVOT`  `[ ] KILL`  `[ ] NEED_INFO`",
+                "- **一句话结论与各方核心分歧**: _由主席（Antigravity）对比各方独立盲审后直击要害填写（无跑偏则免填冗余表格）_",
+                "",
+                "## 2. 未被击破的致命风险与建设性修正（Fatal Risks & Constructive Salvage）",
+                "- **关键风险 / 少数派保留警告**: _严禁按票数淹没未被证据击破的有效异议；若无则写“无”_",
+                "- **建设性修正方案（若需 `PIVOT`）**: _能保住 North Star 的更简架构或更严密表述_",
+                "",
+                "## 3. 最小决胜验证动作（Cheapest Falsification / Probe）",
+                "- **下一步最小验证**: _用最低成本直接终结分歧的实验、探针或拍板问题_",
+                "",
+                CHAIR_SYNTHESIS_END,
+                "",
+                "## 4. 完整原始发言存档（按需展开）",
+                "",
+            ]
+        )
+    else:
+        # Compact Mermaid overview skeleton (Chair enriches labels during synthesis)
+        mermaid_lines = [
+            "```mermaid",
+            "flowchart LR",
+            f'    NS["North Star: {_mermaid_safe(north_star or session["topic"])}"]',
+        ]
+        for idx, c in enumerate(critics, start=1):
+            cid = c["id"]
+            o_last = r2.get(cid) or r1.get(cid) or {}
+            v_last = o_last.get("verdict") or extract_verdict(str(o_last.get("text") or ""))
+            mermaid_lines.append(
+                f'    P{idx}["{c["peer_label"]} ({c["role"]}): {v_last}"]'
+            )
+            mermaid_lines.append(f"    NS --> P{idx}")
+            mermaid_lines.append(f"    P{idx} --> D")
+        mermaid_lines.append('    D["Chair & Human Decision (GO / PIVOT / KILL)"]')
+        mermaid_lines.append("```")
+
+        lines.extend(
+            [
+                "",
+                CHAIR_SYNTHESIS_START,
+                "",
+                "## 1. 核心目标锚点与防跑偏检查（North Star & Drift Check）",
+                "",
+                f"{_DRIFT_CHECK_FIELD}`[ ] 未偏离核心目标`  `[ ] 存在部分跑偏讨论（已在下方标注隔离）`",
+                "- **Steelman 理解核对**: _审稿人开篇 2–3 句复述是否准确理解了你的原意，还是在打稻草人？_",
+                "- **跑偏/越界提示**: _由主席（Antigravity）汇总审稿中是否出现偷换问题、过度发散或偏离约束的讨论_",
+                "",
+                _EXECUTIVE_BRIEF_HEADING,
+                "",
+                "- **主席综合建议**: `[ ] GO`  `[ ] PIVOT`  `[ ] KILL`  `[ ] NEED_INFO`",
+                "- **一句话结论**: _由主席（Antigravity）在阅读全部审稿原文后填写_",
+                "",
+                "### 辩论全景图（5 秒看全局）",
+                *mermaid_lines,
+                "",
+                "## 3. 核心关注点与争论焦点矩阵（Focus & Contention Matrix）",
+                "| 核心议题 / 风险点 | 为何关键 | 各方立场与核心论据 | 共识 / 分歧状态 | 是否紧扣目标 |",
+                "| :--- | :--- | :--- | :---: | :---: |",
+                "| _（待主席提炼）_ | _（影响范围）_ | _（Peer A vs Peer B / Chair）_ | `共识` / `分歧` | `紧扣` / `跑偏` |",
+                "",
+                "## 4. 未被反驳的少数派保留意见（Unrefuted Minority Report）",
+                "> **防共识坍塌铁律**：严禁按票数淹没少数派有效异议；任何未被正面逻辑或证据击破的少数派警告必须在此单独高亮。",
+                "- _（若存在未被反驳的少数派核心风险，由主席在此逐条列出；若无则写“无”）_",
                 "",
             ]
         )
 
-    next_sec = 6 if include_r2_audit else 5
-    lines.extend(
-        [
-            f"## {next_sec}. 最小验证动作、人类拍板与推翻条件（ADR 留档区）",
-            "- **最小决胜验证（MVP / Discriminating Probe）**: _用最低成本直接终结核心分歧的检验动作_",
-            "- **需要你拍板的问题**:",
-            "  1. _审稿人的 Steelman 复述是否准确？核心方向有没有被带偏？_",
-            "  2. _是否按最小验证动作进入 `Build` 模式，还是先调整范围 / 放弃？_",
-            "- **最终决策与推翻条件（Revisit Triggers — 便于日后复盘）**:",
-            "  - **最终拍板**: `[ ] GO`  `[ ] PIVOT`  `[ ] KILL`  `[ ] NEED_INFO`",
-            "  - **否决的替代方案及原因**: _记录放弃了哪条路、为什么_",
-            "  - **Revisit Triggers（触发重新评估的条件）**: _当什么新数据/指标/成本变化出现时，应推翻今天这个决定？_",
-            "",
-            CHAIR_SYNTHESIS_END,
-            "",
-            f"## {next_sec + 1}. 完整原始发言存档（按需展开）",
-            "",
-        ]
-    )
+        include_r2_audit = bool(r2) or status == "PAUSED_AFTER_R1"
+        if include_r2_audit:
+            lines.extend(
+                [
+                    "## 5. 立场演变与防奉承审计（Round 1 -> Round 2 Audit）",
+                    "- **坚持立场的分歧点（`HELD_FIRM`）**: _哪些反对意见经受住了交叉质询？_",
+                    "- **基于证据的修正（`UPDATED_ON_EVIDENCE`）**: _谁改变了看法，依据了哪条具体证据？_",
+                    "- **奉承/无依据妥协预警**: _若存在无新证据却突然改口赞同，在此明确标红_",
+                    "",
+                ]
+            )
+
+        next_sec = 6 if include_r2_audit else 5
+        lines.extend(
+            [
+                f"## {next_sec}. 最小验证动作、人类拍板与推翻条件（ADR 留档区）",
+                "- **最小决胜验证（MVP / Discriminating Probe）**: _用最低成本直接终结核心分歧的检验动作_",
+                "- **需要你拍板的问题**:",
+                "  1. _审稿人的 Steelman 复述是否准确？核心方向有没有被带偏？_",
+                "  2. _是否按最小验证动作进入 `Build` 模式，还是先调整范围 / 放弃？_",
+                "- **最终决策与推翻条件（Revisit Triggers — 便于日后复盘）**:",
+                "  - **最终拍板**: `[ ] GO`  `[ ] PIVOT`  `[ ] KILL`  `[ ] NEED_INFO`",
+                "  - **否决的替代方案及原因**: _记录放弃了哪条路、为什么_",
+                "  - **Revisit Triggers（触发重新评估的条件）**: _当什么新数据/指标/成本变化出现时，应推翻今天这个决定？_",
+                "",
+                CHAIR_SYNTHESIS_END,
+                "",
+                f"## {next_sec + 1}. 完整原始发言存档（按需展开）",
+                "",
+            ]
+        )
 
     for c in critics:
         cid = c["id"]
@@ -673,9 +744,13 @@ def _run_round2(
             )
         return c["id"], res
 
-    # Pre-shuffle peers per critic deterministically on the main thread (mitigates position bias)
+    # Pre-shuffle peers per external critic deterministically on the main thread (mitigates position bias).
+    # Precomputed blind stances (e.g. Antigravity's `--chair-stance-file`) participate as anonymized peer inputs
+    # for external critics to cross-examine without spawning a subprocess of their own.
     prepared: list[tuple[dict[str, Any], list[tuple[str, str]]]] = []
     for c in ok_r1:
+        if c.get("precomputed"):
+            continue
         others = [other for other in ok_r1 if other["id"] != c["id"]]
         rng.shuffle(others)
         peers_payload = [
@@ -689,7 +764,10 @@ def _run_round2(
         ]
         prepared.append((c, peers_payload))
 
-    max_workers = max(1, min(len(ok_r1), 4))
+    if not prepared:
+        return round2_results
+
+    max_workers = max(1, min(len(prepared), 4))
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futs = [pool.submit(_exec_one, c, peers_payload) for c, peers_payload in prepared]
         for fut in as_completed(futs):
@@ -812,6 +890,9 @@ def run_council(
     critics: list[dict[str, Any]],
     evidence: str = "",
     north_star: str = "",
+    chair_stance: str = "",
+    chair_model: str | None = None,
+    detail: str | None = None,
     rounds: int = 1,
     pause_after_r1: bool = False,
     early_stop: bool = True,
@@ -823,6 +904,7 @@ def run_council(
     """Execute a blind-first, round-capped multi-model council session."""
     if mode not in VALID_COUNCIL_MODES:
         raise ValueError(f"Unsupported council mode '{mode}'. Expected one of {VALID_COUNCIL_MODES}.")
+    eff_detail = resolve_council_detail(detail, cfg)
     council_cfg = cfg.get("council") or {}
     capped_rounds = max(1, min(int(rounds), resolve_max_rounds(cfg)))
     eff_timeout = int(timeout or council_cfg.get("timeout") or 300)
@@ -833,13 +915,45 @@ def run_council(
     )
     call_provider = invoker or orch_providers.invoke_readonly_provider
 
+    clean_chair_stance = chair_stance.strip()
+    panel_critics: list[dict[str, Any]] = []
+    if clean_chair_stance:
+        panel_critics.append(build_chair_blind_critic(chair_model))
+        for idx, c in enumerate(critics, start=1):
+            shifted = dict(c)
+            shifted["peer_label"] = f"Peer {chr(ord('A') + (idx % 26))}"
+            panel_critics.append(shifted)
+    else:
+        panel_critics = [dict(c) for c in critics]
+
+    external_critics = [c for c in panel_critics if not c.get("precomputed")]
+
     ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
     session_id = f"{ts}_{_slugify(topic)}"
     session_dir = repo_root / ".agent_runs" / "_council" / session_id
     with tempfile.TemporaryDirectory(prefix="codex_orch_council_", dir=_staging_parent(repo_root)) as tmp_dir:
         staging_dir = Path(tmp_dir)
-        # Round 1: Blind independent critiques (concurrent across critics)
+        # Round 1: Blind independent critiques (precomputed Chair blind stance + concurrent external critics)
         round1_results: dict[str, dict[str, Any]] = {}
+        if clean_chair_stance:
+            chair_c = panel_critics[0]
+            round1_results[chair_c["id"]] = {
+                "ok": True,
+                "provider": chair_c["provider"],
+                "exit_code": 0,
+                "duration_seconds": 0.0,
+                "timed_out": False,
+                "model": chair_c["model"],
+                "effort": None,
+                "session_id": "chair_blind_r1",
+                "usage": {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0},
+                "errors": [],
+                "verdict": extract_verdict(clean_chair_stance),
+                "text": clean_chair_stance,
+            }
+            (staging_dir / f"round1_{chair_c['id']}.md").write_text(
+                clean_chair_stance + "\n", encoding="utf-8"
+            )
 
         def _run_r1(c: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             sys_p, user_p = build_round1_prompt(
@@ -870,14 +984,16 @@ def run_council(
                 )
             return c["id"], res
 
-        max_workers = max(1, min(len(critics), 4))
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = [pool.submit(_run_r1, c) for c in critics]
-            for fut in as_completed(futs):
-                cid, res = fut.result()
-                round1_results[cid] = res
+        if external_critics:
+            max_workers = max(1, min(len(external_critics), 4))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futs = [pool.submit(_run_r1, c) for c in external_critics]
+                for fut in as_completed(futs):
+                    cid, res = fut.result()
+                    round1_results[cid] = res
 
-        ok_r1 = [c for c in critics if (round1_results.get(c["id"]) or {}).get("ok")]
+        ok_r1 = [c for c in panel_critics if (round1_results.get(c["id"]) or {}).get("ok")]
+        external_ok_r1 = [c for c in ok_r1 if not c.get("precomputed")]
         round2_results: dict[str, dict[str, Any]] = {}
         rounds_executed = 1
         early_stopped = False
@@ -886,10 +1002,10 @@ def run_council(
 
         if pause_after_r1:
             status = "PAUSED_AFTER_R1"
-        elif capped_rounds >= 2 and len(ok_r1) >= 2:
+        elif capped_rounds >= 2 and len(ok_r1) >= 2 and len(external_ok_r1) >= 1:
             if early_stop:
                 early_stopped, early_stop_reason = should_early_stop(
-                    round1_results, ok_r1, total_requested=len(critics)
+                    round1_results, ok_r1, total_requested=len(panel_critics)
                 )
             if not early_stopped:
                 rounds_executed = 2
@@ -917,7 +1033,14 @@ def run_council(
         (session_dir / "north_star.md").write_text(north_star.strip() + "\n", encoding="utf-8")
     if evidence.strip():
         (session_dir / "evidence.md").write_text(evidence.strip() + "\n", encoding="utf-8")
+    if clean_chair_stance:
+        (session_dir / "chair_stance.md").write_text(clean_chair_stance + "\n", encoding="utf-8")
 
+    external_ok = (
+        any((round1_results.get(c["id"]) or {}).get("ok") for c in external_critics)
+        if external_critics
+        else any(r.get("ok") for r in round1_results.values())
+    )
     session: dict[str, Any] = {
         "session_id": session_id,
         "session_dir": str(session_dir),
@@ -925,6 +1048,8 @@ def run_council(
         "status": status,
         "topic": topic,
         "mode": mode,
+        "detail": eff_detail,
+        "has_chair_stance": bool(clean_chair_stance),
         "north_star": north_star.strip(),
         "human_steering": "",
         "rounds_requested": rounds,
@@ -933,12 +1058,12 @@ def run_council(
         "early_stop_reason": early_stop_reason,
         "anonymize_peers": eff_anon,
         "has_evidence": bool(evidence.strip()),
-        "critics": critics,
+        "critics": panel_critics,
         "rounds": {
             "round_1": round1_results,
             **({"round_2": round2_results} if round2_results else {}),
         },
-        "ok": any(r.get("ok") for r in round1_results.values()),
+        "ok": external_ok,
     }
     return _persist_session(repo_root, session_dir, session, save_to=save_to)
 
@@ -973,9 +1098,10 @@ def continue_council(
     round1_results = (session.get("rounds") or {}).get("round_1") or {}
     critics = session.get("critics") or []
     ok_r1 = [c for c in critics if (round1_results.get(c["id"]) or {}).get("ok")]
-    if len(ok_r1) < 2:
+    external_ok_r1 = [c for c in ok_r1 if not c.get("precomputed")]
+    if len(ok_r1) < 2 or not external_ok_r1:
         raise ValueError(
-            "Round 2 cross-examination requires at least 2 successful Round 1 critics."
+            "Round 2 cross-examination requires at least 2 successful Round 1 critics (including >= 1 external critic)."
         )
 
     council_cfg = cfg.get("council") or {}

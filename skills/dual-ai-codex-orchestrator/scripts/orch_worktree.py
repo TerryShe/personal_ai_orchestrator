@@ -31,6 +31,8 @@ def _run_git(
         cwd=str(repo_or_wt),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
     )
@@ -76,7 +78,11 @@ def worktree_path_for(repo_root: Path, ticket: str, cfg: dict[str, Any]) -> Path
 def _merged_env(cfg: dict[str, Any], repo_root: Path, worktree_path: Path) -> dict[str, str]:
     env = os.environ.copy()
     for k, v in (cfg.get("env") or {}).items():
-        env[str(k)] = os.path.expandvars(os.path.expanduser(str(v)))
+        raw = str(v)
+        expanded = os.path.expandvars(os.path.expanduser(raw))
+        if os.name == "nt" and raw.startswith("~"):
+            expanded = os.path.normpath(expanded)
+        env[str(k)] = expanded
     env["CODEX_ORCH_REPO_ROOT"] = str(repo_root)
     env["CODEX_ORCH_WORKTREE"] = str(worktree_path)
     return env
@@ -102,6 +108,8 @@ def run_setup_hooks(
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -369,6 +377,8 @@ def run_verify_gates(
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=gate_timeout,
                 check=False,
             )

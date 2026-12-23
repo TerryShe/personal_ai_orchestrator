@@ -4,7 +4,7 @@
 This repository uses the **`hybrid`** profile combining lightweight research exploration with engineering-grade delivery across 3 auto-routed work modes:
 
 1. **`Direct`**: Pure Q&A, read-only exploration, docs-only updates, or trivial 1–2 line fixes -> handle directly.
-2. **`Council` (Load `ai-council` Skill)**: Research ideas, architecture trade-offs, high-stakes product/strategy decisions, or stubborn root-cause debugging -> lock `--north-star`, gather evidence first, confirm in one sentence, run `codex-orch council` (read-only, blind-first, `<= 2` rounds), and deliver human-readable **Council Minutes** (Drift Check & Contention Matrix).
+2. **`Council` (Load `ai-council` Skill)**: High-uncertainty research hypotheses, irreversible architecture/strategy decisions, or stubborn bugs after `>= 2` failed attempts -> lock `--north-star`, record Antigravity's blind R1 stance (`--chair-stance-file`), run `codex-orch council` (read-only, cross-family blind-first, `<= 2` rounds), and deliver `--brief` Rapid Briefs or full human-readable **Council Minutes**.
 3. **`Build` (Load `dual-ai-codex-orchestrator` Skill)**:
    - For exploratory experiment scripts: use isolated worktrees + scientific integrity checks (anti-reward-hacking, fixed seeds, zero leakage) without heavy boilerplate.
    - For core production code/modules: follow the full engineering workflow (isolated worktree/branch, tiered routing via `codex-orch run`, 0-token `[gates]` verification, independent review with Oracle Protection, `--no-ff` merge).

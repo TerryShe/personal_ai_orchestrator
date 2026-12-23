@@ -42,21 +42,23 @@ setup = []
 # build = "./gradlew assembleDebug"
 
 [tiers.simple]
-model = "gpt-6.2-sol"
+# "auto-sol" automatically resolves to the newest gpt-*-sol in ~/.codex/models_cache.json (e.g. gpt-6.2-sol)
+model = "auto-sol"
 effort = "xhigh"
 
 [tiers.medium]
-model = "gpt-6.2-astra"
+# "auto-astra" automatically resolves to the newest gpt-*-astra (or newer-gen flagship) in ~/.codex/models_cache.json (e.g. gpt-6.3-astra)
+model = "auto-astra"
 effort = "high"
 
 [tiers.hard]
-model = "gpt-6.2-astra"
+model = "auto-astra"
 effort = "xhigh"
 
 [providers.codex]
 bin = "codex"
 enabled = true
-default_model = "gpt-6.2-astra"
+default_model = "auto-astra"
 default_effort = "high"
 
 [providers.claude]
@@ -76,6 +78,8 @@ council_critics = ["codex:reviewer2"]
 # "auto" selects by project profile (engineering->architecture, research->research, hybrid->decision)
 # or pin explicitly to "research" | "architecture" | "decision" | "debug"
 default_mode = "auto"
+# "full" emits 7-section ADR Council Minutes; "brief" emits a 3-block rapid second-opinion brief
+default_detail = "full"
 max_rounds = 2
 anonymize_peers = true
 timeout = 300

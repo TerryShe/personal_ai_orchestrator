@@ -9,10 +9,10 @@ description: >-
   quota and task cost/duration reports.
 ---
 
-# Dual-AI Codex Orchestrator (`v1.6.0`)
+# Dual-AI Codex Orchestrator (`v1.7.0`)
 
 Use this workflow to manage **Build Mode** software engineering in **any** repository with strict role separation, isolated Git worktrees, declarative 0-token gates, screenshot-in-the-loop UI fixes, parallel Task DAG execution, deterministic complexity routing, and auditable review loops.
-> For pre-coding high-stakes deliberation (**research vetting**, **architecture trade-offs**, **major decisions**, or **stubborn root-cause debugging**), use the sibling **`ai-council`** skill (`codex-orch council`) to generate human-readable **Council Minutes** with Drift Check and Contention Matrix before touching code.
+> For pre-coding high-stakes deliberation (**research vetting**, **irreversible architecture trade-offs**, **major one-way-door decisions**, or **stubborn bugs after `>= 2` failed attempts**), use the sibling **`ai-council`** skill (`codex-orch council` — supporting true cross-family `--chair-stance-file` blind panels and `--brief` rapid second opinions) before touching code.
 
 ## Role Boundaries
 
@@ -64,9 +64,9 @@ Configure `[worktree].setup` and `[gates]` in `codex-orch.toml` early so every w
 
 | Difficulty Tier | CLI Flags | Model & Effort | Deterministic Rubric (Scope · Risk · Ambiguity) |
 | :--- | :--- | :--- | :--- |
-| **Simple** | `--tier simple` | `gpt-6.2-sol` · `xhigh` | 1–3 files, isolated helpers/UI polish/copy/config/unit tests, or minor review-round fixes |
-| **Medium** | `--tier medium` | `gpt-6.2-astra` · `high` | Single subsystem (multi-file), standard REST/DTO/UI/CRUD with frozen architecture/contracts |
-| **Hard** | `--tier hard --effort <xhigh\|max\|ultra>` | `gpt-6.2-astra` · `xhigh` / `max` / `ultra` *(Master Controller chooses)* | Cross-module invariants, concurrency/locks, crypto/auth/security, multi-tier fallback collectors, or ambiguous debugging |
+| **Simple** | `--tier simple` | `gpt-6.2-sol` *(auto-latest Sol)* · `xhigh` | 1–3 files, isolated helpers/UI polish/copy/config/unit tests, or minor review-round fixes |
+| **Medium** | `--tier medium` | `gpt-6.3-astra` *(auto-latest Astra)* · `high` | Single subsystem (multi-file), standard REST/DTO/UI/CRUD with frozen architecture/contracts |
+| **Hard** | `--tier hard --effort <xhigh\|max\|ultra\|persistent>` | `gpt-6.3-astra` *(auto-latest Astra)* · `xhigh` / `max` / `ultra` / `persistent` *(Master Controller chooses)* | Cross-module invariants, concurrency/locks, crypto/auth/security, multi-tier fallback collectors, or ambiguous debugging |
 
 3. Dispatch Codex inside the worktree with 0-token auto-verify, rollback checkpoint, and optional screenshot(s) (`-i` / `--image`):
    ```bash
